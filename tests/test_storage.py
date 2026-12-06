@@ -1,9 +1,13 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import time
-from models import SessionStateData, BotStateEnum
-from storage.session_repository import SessionRepository
+import pytest
+
+from models import BotStateEnum, SessionStateData
 from storage.chat_repository import ChatRepository
+from storage.file_utils import atomic_write_json, ensure_safe_path, sanitize_safe_name
+from storage.session_repository import SessionRepository
 
 
 def test_session_repository_save_load_and_missing(tmp_path, sample_threat_factory):
@@ -45,6 +49,11 @@ def test_session_repository_corrupted_json(tmp_path):
     loaded = repo.load(default_context="Fallback Scenario")
     assert loaded.general_context == "Fallback Scenario"
     assert loaded.assessment_results == []
+
+    corrupt_backup = tmp_path / "bad_session.json.corrupt"
+    assert corrupt_backup.exists()
+    assert corrupt_backup.read_text(encoding="utf-8") == "{not valid json"
+    assert not filepath.exists()
 
 
 def test_chat_repository_crud_and_sorting(tmp_path):
@@ -102,3 +111,149 @@ def test_chat_repository_crud_and_sorting(tmp_path):
 
     assert repo.delete_chat("Renamed_Chat") is True
     assert "Renamed_Chat" not in repo.list_chats()
+
+
+def test_session_repository_multithreaded_concurrency(tmp_path):
+    filepath = tmp_path / "concurrent_session.json"
+    repo = SessionRepository(filepath=str(filepath))
+
+    def worker(worker_id: int) -> None:
+        for iteration in range(25):
+            state = SessionStateData(
+                bot_state=BotStateEnum.DISCUSSING_THREAT,
+                general_context=f"worker-{worker_id}-iter-{iteration}",
+            )
+            repo.save(state)
+            loaded = repo.load(default_context="fallback")
+            assert loaded.general_context.startswith("worker-")
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = [executor.submit(worker, idx) for idx in range(8)]
+        for future in futures:
+            future.result()
+
+    assert filepath.exists()
+    raw_data = json.loads(filepath.read_text(encoding="utf-8"))
+    validated = SessionStateData.model_validate(raw_data)
+    assert validated.general_context.startswith("worker-")
+
+    leftover_tmp = [f for f in os.listdir(tmp_path) if f.startswith(".tmp_")]
+    assert leftover_tmp == []
+
+
+def test_chat_repository_multithreaded_concurrency(tmp_path):
+    chats_dir = tmp_path / "chats"
+    repo = ChatRepository(chats_dir=str(chats_dir))
+    chat_name = repo.create_chat("Shared_Chat")
+
+    def worker(worker_id: int) -> None:
+        for iteration in range(25):
+            messages = [
+                {"role": "user", "content": f"w{worker_id}-i{iteration}"},
+                {"role": "assistant", "content": f"ack-{worker_id}-{iteration}"},
+            ]
+            repo.save_chat(chat_name, messages)
+            loaded = repo.load_chat(chat_name)
+            assert isinstance(loaded, list)
+            assert len(loaded) == 2
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = [executor.submit(worker, idx) for idx in range(8)]
+        for future in futures:
+            future.result()
+
+    final_path = chats_dir / f"{chat_name}.json"
+    assert final_path.exists()
+    final_data = json.loads(final_path.read_text(encoding="utf-8"))
+    assert isinstance(final_data, list)
+    assert len(final_data) == 2
+
+    leftover_tmp = [f for f in os.listdir(chats_dir) if f.startswith(".tmp_")]
+    assert leftover_tmp == []
+
+
+def test_multi_session_isolation(tmp_path):
+    sessions_dir = tmp_path / "sessions"
+    alice_session = SessionRepository(
+        sessions_dir=str(sessions_dir), session_id="alice"
+    )
+    bob_session = SessionRepository(sessions_dir=str(sessions_dir), session_id="bob")
+
+    assert alice_session.filepath != bob_session.filepath
+    alice_session.save(SessionStateData(general_context="Alice Context"))
+    bob_session.save(SessionStateData(general_context="Bob Context"))
+
+    assert alice_session.load().general_context == "Alice Context"
+    assert bob_session.load().general_context == "Bob Context"
+
+    chats_dir = tmp_path / "chats"
+    alice_chats = ChatRepository(chats_dir=str(chats_dir), session_id="alice")
+    bob_chats = ChatRepository(chats_dir=str(chats_dir), session_id="bob")
+
+    alice_chats.save_chat("analysis", [{"role": "user", "content": "Alice msg"}])
+    bob_chats.save_chat("report", [{"role": "user", "content": "Bob msg"}])
+
+    assert alice_chats.list_chats() == ["analysis"]
+    assert bob_chats.list_chats() == ["report"]
+    assert alice_chats.load_chat("report") == []
+    assert bob_chats.load_chat("analysis") == []
+    assert alice_chats.load_chat("analysis") == [
+        {"role": "user", "content": "Alice msg"}
+    ]
+    assert bob_chats.load_chat("report") == [{"role": "user", "content": "Bob msg"}]
+
+
+def test_chat_repository_path_traversal_and_edge_case_names(tmp_path):
+    chats_dir = tmp_path / "chats"
+    repo = ChatRepository(chats_dir=str(chats_dir))
+    real_chats_dir = os.path.realpath(str(chats_dir))
+
+    malicious_names = [
+        "..",
+        ".",
+        "...",
+        "../../etc/passwd",
+        ".hidden_file",
+        "a" * 250,
+    ]
+
+    for raw_name in malicious_names:
+        created_name = repo.create_chat(raw_name)
+        repo.save_chat(created_name, [{"role": "user", "content": raw_name}])
+        resolved_path = os.path.realpath(repo._get_path(created_name))
+
+        assert os.path.commonpath([real_chats_dir, resolved_path]) == real_chats_dir
+        assert resolved_path != real_chats_dir
+        assert os.path.exists(resolved_path)
+        assert not os.path.basename(resolved_path).startswith(".")
+        assert len(created_name) <= 105
+
+
+def test_ensure_safe_path_rejects_escape_and_base_dir(tmp_path):
+    outside_candidate = os.path.join(str(tmp_path), "..", "outside.json")
+    with pytest.raises(ValueError, match="Unsafe path outside base directory"):
+        ensure_safe_path(str(tmp_path), outside_candidate)
+
+    with pytest.raises(ValueError, match="Unsafe path outside base directory"):
+        ensure_safe_path(str(tmp_path), str(tmp_path))
+
+    inside_candidate = os.path.join(str(tmp_path), "nested", "ok.json")
+    resolved = ensure_safe_path(str(tmp_path), inside_candidate)
+    assert resolved == os.path.realpath(inside_candidate)
+
+
+def test_atomic_write_json_cleans_up_temp_file_on_error(tmp_path):
+    target = tmp_path / "failing.json"
+    with pytest.raises(TypeError):
+        atomic_write_json(str(target), {"bad": object()})
+
+    assert not target.exists()
+    leftover_tmp = [f for f in os.listdir(tmp_path) if f.startswith(".tmp_")]
+    assert leftover_tmp == []
+
+
+def test_sanitize_safe_name_edge_cases():
+    assert sanitize_safe_name("  ..hidden..name..  ") == "hiddenname"
+    assert len(sanitize_safe_name("x" * 200, max_length=50)) == 50
+    fallback = sanitize_safe_name("...", fallback_prefix="session")
+    assert fallback.startswith("session_")
