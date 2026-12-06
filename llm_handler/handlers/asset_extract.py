@@ -1,0 +1,64 @@
+import logging
+from typing import Tuple
+
+from core.asset_extractor import AssetExtractor
+from models import SessionStateData
+
+logger = logging.getLogger(__name__)
+
+
+def handle_asset_extract(
+    state: SessionStateData,
+    asset_extractor: AssetExtractor,
+) -> Tuple[str, SessionStateData]:
+    """Estrae gli asset proteggibili dalla documentazione e li unisce allo stato senza duplicati."""
+    try:
+        res = asset_extractor.extract_assets_pipeline(
+            extra_text=state.general_context,
+            general_context=state.general_context,
+        )
+    except Exception as exc:
+        logger.error("Asset extraction failed: %s", exc)
+        return f"An error occurred during asset extraction: {exc}", state
+
+    if res.candidate_terms_count == 0:
+        return (
+            "No system documents or general context found to extract assets from. "
+            "Please add system description files in `system_documents/` or fill in the General Context.",
+            state,
+        )
+
+    if not res.final_assets:
+        return (
+            f"Processed **{res.candidate_terms_count}** candidate terms across **{res.clusters_after_merge}** "
+            f"semantic clusters, but no protectable assets were selected.",
+            state,
+        )
+
+    existing_map = {a.name.lower(): a for a in state.extracted_assets}
+    for item in res.described_assets:
+        key = item.name.lower()
+        if key not in existing_map:
+            state.extracted_assets.append(item)
+            existing_map[key] = item
+        elif (
+            existing_map[key].description in ("", "Descrizione non disponibile.")
+            and item.description
+        ):
+            existing_map[key].description = item.description
+
+    assets_bullets = "\n".join(
+        f"- **{item.name}**: {item.description}" for item in res.described_assets
+    )
+    report = (
+        f"### Asset Extraction Completed\n\n"
+        f"**Pipeline Summary:**\n"
+        f"- 📝 **Candidate Nouns (spaCy):** {res.candidate_terms_count}\n"
+        f"- 🎯 **Optimal K-Means Clusters:** {res.optimal_k} *(Silhouette Score: {res.best_silhouette_score:.3f})*\n"
+        f"- 🔗 **Clusters after Cohesion & Merge:** {res.clusters_after_merge} *(Selected by LLM: {len(res.selected_clusters)})*\n"
+        f"- 🛡️ **Unique Protectable Assets Identified:** {len(res.described_assets)}\n\n"
+        f"---\n\n"
+        f"**Extracted Assets:**\n"
+        f"{assets_bullets}"
+    )
+    return report, state

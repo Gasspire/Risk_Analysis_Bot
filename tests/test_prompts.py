@@ -490,3 +490,18 @@ def test_intent_and_contextual_asset_examples_schema_validity() -> None:
     for obj in ctx_objs:
         validated_ctx = models.AssetDescriptionsOutput.model_validate(obj)
         assert len(validated_ctx.assets) >= 3
+
+
+def test_state_extractor_prompt_documents_none_security_measures_rule() -> None:
+    tmpl = ChatPromptTemplate.from_messages(
+        [("system", prompt.STATE_EXTRACTOR_PROMPT), ("human", "{input}")]
+    )
+    assert set(tmpl.input_variables) == {
+        "current_threat",
+        "current_assets",
+        "current_measures",
+        "input",
+    }
+    assert '"security_measures": "None"' in prompt.STATE_EXTRACTOR_PROMPT
+    assert "nessuna" in prompt.STATE_EXTRACTOR_PROMPT.lower()
+    assert "not null" in prompt.STATE_EXTRACTOR_PROMPT.lower()

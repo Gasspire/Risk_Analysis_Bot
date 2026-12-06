@@ -23,6 +23,11 @@ from models import (
 def test_enums_values():
     assert BotStateEnum.IDLE.value == "IDLE"
     assert BotStateEnum.AWAITING_THREAT_DETAILS.value == "AWAITING_THREAT_DETAILS"
+    assert (
+        BotStateEnum.AWAITING_THREAT_CONFIRMATION.value
+        == "AWAITING_THREAT_CONFIRMATION"
+    )
+    assert BotStateEnum.AWAITING_THREAT_SELECTION.value == "AWAITING_THREAT_SELECTION"
     assert BotStateEnum.DISCUSSING_THREAT.value == "DISCUSSING_THREAT"
 
     assert IntentType.RAG_INFO.value == "rag_info"

@@ -113,15 +113,60 @@ def test_executor_routing_and_overrides(
     out_unk, _ = executor.process_message("???", SessionStateData())
     assert "Intent not recognized" in out_unk
 
-    intent_chain.side_effect = None
+    # Cortocircuito router: quando lo stato è bloccato intent_chain.invoke NON viene chiamata
+    intent_chain.invoke.reset_mock()
+    intent_chain.invoke.side_effect = None
     intent_chain.invoke.return_value = IntentOutput(intent=IntentType.RAG_INFO)
+
     out_p, _ = executor.process_message(
         "Service A and Control A",
         SessionStateData(pending_threat={"threat": "Threat Alpha"}),
     )
     assert out_p == "single ok"
+    intent_chain.invoke.assert_not_called()
+
+    out_confirm, _ = executor.process_message(
+        "conferma",
+        SessionStateData(
+            bot_state=BotStateEnum.AWAITING_THREAT_CONFIRMATION,
+            pending_threat={
+                "threat": "Threat Alpha",
+                "affected_assets": "Service A",
+                "security_measures": "None",
+            },
+        ),
+    )
+    assert out_confirm == "single ok"
+    intent_chain.invoke.assert_not_called()
+
+    out_cancel_confirm, st_cancel_confirm = executor.process_message(
+        "cancel",
+        SessionStateData(
+            bot_state=BotStateEnum.AWAITING_THREAT_CONFIRMATION,
+            pending_threat={
+                "threat": "Threat Alpha",
+                "affected_assets": "Service A",
+                "security_measures": "None",
+            },
+        ),
+    )
+    assert "cancelled" in out_cancel_confirm.lower()
+    assert st_cancel_confirm.bot_state == BotStateEnum.IDLE
+    assert st_cancel_confirm.pending_threat is None
+    intent_chain.invoke.assert_not_called()
 
     out_d, _ = executor.process_message(
         "Change score", SessionStateData(active_threat_id="t1")
     )
     assert out_d == "discuss ok"
+    intent_chain.invoke.assert_not_called()
+
+    out_sel, _ = executor.process_message(
+        "1",
+        SessionStateData(
+            bot_state=BotStateEnum.AWAITING_THREAT_SELECTION,
+            pending_discussion_candidates=["t1", "t2"],
+        ),
+    )
+    assert out_sel == "discuss ok"
+    intent_chain.invoke.assert_not_called()
