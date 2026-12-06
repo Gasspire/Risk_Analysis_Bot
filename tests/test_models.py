@@ -1,5 +1,9 @@
+import pytest
+from pydantic import ValidationError
+
 from models import (
     BotStateEnum,
+    EvaluationStatus,
     IntentType,
     IntentOutput,
     ThreatRecord,
@@ -112,3 +116,185 @@ def test_llm_output_models():
         ]
     )
     assert desc_out.assets[0].name == "App Server"
+
+
+def test_evaluation_status_and_threat_record_defaults():
+    assert EvaluationStatus.PENDING.value == "PENDING"
+    assert EvaluationStatus.EVALUATED.value == "EVALUATED"
+    assert EvaluationStatus.ERROR.value == "ERROR"
+
+    record = ThreatRecord(
+        id="  t-default  ",
+        threat="  Unauthorized Access  ",
+        affected_assets="  Auth Service  ",
+        security_measures="  MFA  ",
+    )
+    assert record.id == "t-default"
+    assert record.threat == "Unauthorized Access"
+    assert record.affected_assets == "Auth Service"
+    assert record.security_measures == "MFA"
+    assert record.status == EvaluationStatus.PENDING
+    assert record.error_message is None
+    assert record.likelihood_reasoning == "Da valutare."
+    assert record.impact_reasoning == "Da valutare."
+
+    err_record = ThreatRecord(
+        id="t-err",
+        threat="Service Outage",
+        affected_assets="API Gateway",
+        security_measures="Rate Limiting",
+        status=EvaluationStatus.ERROR,
+        error_message="LLM timeout",
+    )
+    assert err_record.status == EvaluationStatus.ERROR
+    assert err_record.error_message == "LLM timeout"
+
+
+@pytest.mark.parametrize(
+    "invalid_kwargs",
+    [
+        {"likelihood": 0},
+        {"likelihood": 6},
+        {"impact": 0},
+        {"impact": -1},
+        {"impact": 6},
+        {"risk_factor": 0},
+        {"risk_factor": 26},
+        {"threat": "   "},
+        {"id": ""},
+        {"affected_assets": "  "},
+        {"security_measures": ""},
+        {"affected_assets": None},
+    ],
+)
+def test_threat_record_validation_errors(invalid_kwargs):
+    base_kwargs = {
+        "id": "t1",
+        "threat": "Credential Stuffing",
+        "affected_assets": "Auth Service",
+        "security_measures": "MFA",
+    }
+    base_kwargs.update(invalid_kwargs)
+    with pytest.raises(ValidationError):
+        ThreatRecord(**base_kwargs)
+
+
+def test_threat_record_risk_factor_auto_sync():
+    rec_omitted = ThreatRecord(
+        id="t1",
+        threat="Data Tampering",
+        affected_assets="Database",
+        security_measures="Integrity Checks",
+        likelihood=4,
+        impact=5,
+    )
+    assert rec_omitted.risk_factor == 20
+
+    rec_inconsistent = ThreatRecord(
+        id="t2",
+        threat="Data Tampering",
+        affected_assets="Database",
+        security_measures="Integrity Checks",
+        likelihood=4,
+        impact=5,
+        risk_factor=1,
+    )
+    assert rec_inconsistent.risk_factor == 20
+
+
+@pytest.mark.parametrize("bad_score", [0, 6])
+def test_impact_and_likelihood_score_bounds(bad_score):
+    with pytest.raises(ValidationError):
+        ImpactOutput(
+            worst_case_scenario="Data loss",
+            mitigative_controls_evaluation="Backups",
+            human_safety_and_business_impact="Downtime",
+            impact_reasoning="Valid reasoning.",
+            impact_score=bad_score,
+        )
+
+    with pytest.raises(ValidationError):
+        LikelihoodOutput(
+            historical_frequency_analysis="Rare",
+            preventive_controls_evaluation="MFA",
+            ease_of_execution="Hard",
+            likelihood_reasoning="Valid reasoning.",
+            likelihood_score=bad_score,
+        )
+
+
+def test_llm_and_asset_string_validators():
+    with pytest.raises(ValidationError):
+        ImpactOutput(
+            worst_case_scenario="Data loss",
+            mitigative_controls_evaluation="Backups",
+            human_safety_and_business_impact="Downtime",
+            impact_reasoning="   ",
+            impact_score=3,
+        )
+
+    with pytest.raises(ValidationError):
+        LikelihoodOutput(
+            historical_frequency_analysis="Rare",
+            preventive_controls_evaluation="MFA",
+            ease_of_execution="Hard",
+            likelihood_reasoning="",
+            likelihood_score=3,
+        )
+
+    with pytest.raises(ValidationError):
+        SynthesisOutput(synthesized_reasoning=" ")
+
+    with pytest.raises(ValidationError):
+        ExtractedAssetRecord(name="  ")
+
+    with pytest.raises(ValidationError):
+        MeasureAnalysis(
+            measure_name="",
+            is_preventive=True,
+            preventive_rationale="Blocks access",
+            is_mitigative=False,
+            mitigative_rationale="N/A",
+        )
+
+
+@pytest.mark.parametrize("bad_iterations", [0, 11])
+def test_session_state_num_iterations_bounds(bad_iterations):
+    with pytest.raises(ValidationError):
+        SessionStateData(num_iterations=bad_iterations)
+
+    assert SessionStateData(num_iterations=10).num_iterations == 10
+
+
+def test_session_state_legacy_json_backward_compatibility():
+    legacy_payload = {
+        "bot_state": "IDLE",
+        "general_context": "Legacy system context",
+        "num_iterations": 3,
+        "assessment_results": [
+            {
+                "id": "legacy-1",
+                "threat": "Legacy Threat",
+                "affected_assets": "Legacy Server",
+                "security_measures": "Firewall",
+                "preventive_measures": "Firewall",
+                "mitigative_measures": "None",
+                "likelihood": 3,
+                "impact": 4,
+                "risk_factor": 12,
+                "likelihood_reasoning": "Moderate exposure.",
+                "impact_reasoning": "High operational impact.",
+            }
+        ],
+        "extracted_assets": [{"name": "Legacy Server"}],
+    }
+
+    restored = SessionStateData.model_validate(legacy_payload)
+    assert restored.num_iterations == 3
+    assert len(restored.assessment_results) == 1
+    threat = restored.assessment_results[0]
+    assert threat.id == "legacy-1"
+    assert threat.risk_factor == 12
+    assert threat.status == EvaluationStatus.PENDING
+    assert threat.error_message is None
+    assert restored.extracted_assets[0].description == "Descrizione non disponibile."
