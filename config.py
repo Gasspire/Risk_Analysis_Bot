@@ -88,6 +88,10 @@ class Settings(BaseSettings):
         gt=0.0,
         validation_alias=AliasChoices("LLM_REQUEST_TIMEOUT"),
     )
+    llm_parallel_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("LLM_PARALLEL_ENABLED"),
+    )
     llm_max_workers: int = Field(
         default=2,
         ge=1,
@@ -197,6 +201,7 @@ DEFAULT_CONTEXT: str = settings.default_context
 # Operational & RAG module-level constants
 LLM_NUM_CTX: int = settings.llm_num_ctx
 LLM_REQUEST_TIMEOUT: float = settings.llm_request_timeout
+LLM_PARALLEL_ENABLED: bool = settings.llm_parallel_enabled
 LLM_MAX_WORKERS: int = settings.llm_max_workers
 SESSIONS_DIR: str = settings.sessions_dir
 RAG_SCORE_THRESHOLD: float = settings.rag_score_threshold

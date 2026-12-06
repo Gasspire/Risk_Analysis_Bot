@@ -1,8 +1,13 @@
-from langchain_ollama import ChatOllama
+from typing import Any, Optional
+
 from langchain_core.prompts import ChatPromptTemplate
-from config import MODEL_NAME, TEMPERATURE, BASE_URL
+from langchain_ollama import ChatOllama
+
+import config
+from config import BASE_URL, MODEL_NAME, TEMPERATURE
 import models
 import prompt
+
 
 
 class LLMChainFactory:
@@ -16,24 +21,29 @@ class LLMChainFactory:
         model_name: str = MODEL_NAME,
         temperature: float = TEMPERATURE,
         base_url: str = BASE_URL,
-    ):
+        num_ctx: Optional[int] = None,
+    ) -> None:
         self.model_name = model_name
         self.temperature = temperature
         self.base_url = base_url
+        self.num_ctx: int = (
+            num_ctx if num_ctx is not None else getattr(config, "LLM_NUM_CTX", 8192)
+        )
 
     def get_llm(
         self,
         num_predict: int = 800,
         json_format: bool = False,
-        temperature: float = None,
-        seed: int = None,
+        temperature: Optional[float] = None,
+        seed: Optional[int] = None,
+        num_ctx: Optional[int] = None,
     ) -> ChatOllama:
         """Crea un'istanza di ChatOllama configurata."""
-        kwargs = {
+        kwargs: dict[str, Any] = {
             "model": self.model_name,
             "temperature": self.temperature if temperature is None else temperature,
             "base_url": self.base_url,
-            "num_ctx": 4096,
+            "num_ctx": self.num_ctx if num_ctx is None else num_ctx,
             "num_predict": num_predict,
         }
         if json_format:
@@ -43,7 +53,7 @@ class LLMChainFactory:
 
         return ChatOllama(**kwargs)
 
-    def get_classification_chain(self):
+    def get_classification_chain(self) -> Any:
         llm = self.get_llm()
 
         tmpl = ChatPromptTemplate.from_messages(
@@ -55,7 +65,7 @@ class LLMChainFactory:
 
         return tmpl | llm.with_structured_output(models.TypeOfMeasures)
 
-    def get_likelihood_chain(self):
+    def get_likelihood_chain(self) -> Any:
         llm = self.get_llm()
 
         tmpl = ChatPromptTemplate.from_messages(
@@ -66,7 +76,7 @@ class LLMChainFactory:
         ).partial(likelihood_examples=prompt.LIKELIHOOD_EXAMPLES)
         return tmpl | llm.with_structured_output(models.LikelihoodOutput)
 
-    def get_impact_chain(self):
+    def get_impact_chain(self) -> Any:
         llm = self.get_llm()
 
         tmpl = ChatPromptTemplate.from_messages(
@@ -77,7 +87,7 @@ class LLMChainFactory:
         ).partial(impact_examples=prompt.IMPACT_EXAMPLES)
         return tmpl | llm.with_structured_output(models.ImpactOutput)
 
-    def get_synthesis_chain(self):
+    def get_synthesis_chain(self) -> Any:
         llm = self.get_llm()
 
         tmpl = ChatPromptTemplate.from_messages(
@@ -88,7 +98,7 @@ class LLMChainFactory:
         )
         return tmpl | llm.with_structured_output(models.SynthesisOutput)
 
-    def get_intent_chain(self):
+    def get_intent_chain(self) -> Any:
         llm = self.get_llm(num_predict=300)
         tmpl = ChatPromptTemplate.from_messages(
             [
@@ -98,7 +108,7 @@ class LLMChainFactory:
         ).partial(intent_examples=prompt.INTENT_EXAMPLES)
         return tmpl | llm.with_structured_output(models.IntentOutput)
 
-    def get_rag_info_chain(self):
+    def get_rag_info_chain(self) -> Any:
         llm = self.get_llm()
         tmpl = ChatPromptTemplate.from_messages(
             [
@@ -108,8 +118,13 @@ class LLMChainFactory:
         )
         return tmpl | llm
 
-    def get_asset_extraction_chain(self):
-        llm = self.get_llm(num_predict=2048, temperature=0.0, seed=42)
+    def get_asset_extraction_chain(self) -> Any:
+        llm = self.get_llm(
+            num_predict=2048,
+            temperature=0.0,
+            seed=42,
+            num_ctx=max(self.num_ctx, 8192),
+        )
         tmpl = ChatPromptTemplate.from_messages(
             [
                 ("system", prompt.ASSET_EXTRACTION_SYSTEM_PROMPT),
@@ -118,8 +133,13 @@ class LLMChainFactory:
         ).partial(asset_extraction_examples=prompt.ASSET_EXTRACTION_EXAMPLES)
         return tmpl | llm.with_structured_output(models.AssetExtractionOutput)
 
-    def get_asset_description_chain(self):
-        llm = self.get_llm(num_predict=2048, temperature=0.0, seed=42)
+    def get_asset_description_chain(self) -> Any:
+        llm = self.get_llm(
+            num_predict=2048,
+            temperature=0.0,
+            seed=42,
+            num_ctx=max(self.num_ctx, 8192),
+        )
         tmpl = ChatPromptTemplate.from_messages(
             [
                 ("system", prompt.ASSET_DESCRIPTION_SYSTEM_PROMPT),

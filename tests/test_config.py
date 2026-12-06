@@ -21,6 +21,7 @@ _ALL_CONFIG_ENV_KEYS: tuple[str, ...] = (
     "LLM_NUM_CTX",
     "NUM_CTX",
     "LLM_REQUEST_TIMEOUT",
+    "LLM_PARALLEL_ENABLED",
     "LLM_MAX_WORKERS",
     "CORE_KB_DIR",
     "ASSET_DOCS_DIR",
@@ -53,6 +54,7 @@ def test_settings_safe_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cfg.temperature == 0.1
     assert cfg.llm_num_ctx == 8192
     assert cfg.llm_request_timeout == 120.0
+    assert cfg.llm_parallel_enabled is False
     assert cfg.llm_max_workers == 2
     assert cfg.core_kb_dir == "./documents_rag"
     assert cfg.asset_docs_dir == "./system_documents"
@@ -75,6 +77,7 @@ def test_settings_env_overrides_modern_names(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setenv("LLM_TEMPERATURE", "0.7")
     monkeypatch.setenv("LLM_NUM_CTX", "16384")
     monkeypatch.setenv("LLM_REQUEST_TIMEOUT", "240.5")
+    monkeypatch.setenv("LLM_PARALLEL_ENABLED", "true")
     monkeypatch.setenv("LLM_MAX_WORKERS", "4")
     monkeypatch.setenv("RAG_SCORE_THRESHOLD", "0.55")
     monkeypatch.setenv("ASSET_EXTRACTION_MODE", "contextual")
@@ -88,6 +91,7 @@ def test_settings_env_overrides_modern_names(monkeypatch: pytest.MonkeyPatch) ->
     assert cfg.temperature == 0.7
     assert cfg.llm_num_ctx == 16384
     assert cfg.llm_request_timeout == 240.5
+    assert cfg.llm_parallel_enabled is True
     assert cfg.llm_max_workers == 4
     assert cfg.rag_score_threshold == 0.55
     assert cfg.asset_extraction_mode == "contextual"
@@ -217,6 +221,7 @@ def test_configure_logging_and_module_exports(monkeypatch: pytest.MonkeyPatch) -
         "DEFAULT_CONTEXT",
         "LLM_NUM_CTX",
         "LLM_REQUEST_TIMEOUT",
+        "LLM_PARALLEL_ENABLED",
         "LLM_MAX_WORKERS",
         "SESSIONS_DIR",
         "RAG_SCORE_THRESHOLD",

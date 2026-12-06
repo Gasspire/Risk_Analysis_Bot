@@ -13,7 +13,7 @@ def test_get_llm_options(mock_chat_ollama):
         model="llama3.1",
         temperature=0.2,
         base_url="http://localhost:11434",
-        num_ctx=4096,
+        num_ctx=8192,
         num_predict=800,
     )
 
@@ -22,11 +22,58 @@ def test_get_llm_options(mock_chat_ollama):
         model="llama3.1",
         temperature=0.0,
         base_url="http://localhost:11434",
-        num_ctx=4096,
+        num_ctx=8192,
         num_predict=1024,
         format="json",
         seed=42,
     )
+
+
+@patch("core.llm_chains.ChatOllama")
+def test_num_ctx_custom_factory_and_override(mock_chat_ollama):
+    factory = LLMChainFactory(
+        model_name="llama3.1",
+        temperature=0.1,
+        base_url="http://localhost:11434",
+        num_ctx=16384,
+    )
+    assert factory.num_ctx == 16384
+
+    factory.get_llm()
+    mock_chat_ollama.assert_called_with(
+        model="llama3.1",
+        temperature=0.1,
+        base_url="http://localhost:11434",
+        num_ctx=16384,
+        num_predict=800,
+    )
+
+    factory.get_llm(num_ctx=12288)
+    mock_chat_ollama.assert_called_with(
+        model="llama3.1",
+        temperature=0.1,
+        base_url="http://localhost:11434",
+        num_ctx=12288,
+        num_predict=800,
+    )
+
+
+@patch("core.llm_chains.ChatOllama")
+def test_asset_chains_enforce_minimum_num_ctx_8192(mock_chat_ollama):
+    mock_llm = MagicMock()
+    mock_llm.with_structured_output.return_value = MagicMock()
+    mock_chat_ollama.return_value = mock_llm
+
+    small_ctx_factory = LLMChainFactory(num_ctx=4096)
+    small_ctx_factory.get_asset_extraction_chain()
+    assert mock_chat_ollama.call_args.kwargs["num_ctx"] == 8192
+
+    small_ctx_factory.get_asset_description_chain()
+    assert mock_chat_ollama.call_args.kwargs["num_ctx"] == 8192
+
+    large_ctx_factory = LLMChainFactory(num_ctx=16384)
+    large_ctx_factory.get_asset_extraction_chain()
+    assert mock_chat_ollama.call_args.kwargs["num_ctx"] == 16384
 
 
 @patch("core.llm_chains.ChatOllama")

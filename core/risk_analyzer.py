@@ -1,26 +1,108 @@
+from concurrent.futures import ThreadPoolExecutor
+import logging
 import statistics as stat
-from typing import cast
-from typing import List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
+
+from tenacity import Retrying, stop_after_attempt, wait_exponential, wait_none
+
+import config
+import models
 from models import (
-    ThreatRecord,
-    LikelihoodOutput,
     ImpactOutput,
-    TypeOfMeasures,
+    LikelihoodOutput,
     SynthesisOutput,
+    ThreatRecord,
+    TypeOfMeasures,
 )
 from core.llm_chains import LLMChainFactory
 from core.rag_engine import RAGEngine
 
+logger = logging.getLogger(__name__)
+
+
+class RiskEvaluationError(RuntimeError):
+    """Sollevata quando la valutazione LLM di Likelihood o Impact fallisce dopo i retry."""
+
 
 class RiskAnalyzer:
-    def __init__(self, chain_factory: LLMChainFactory, rag_engine: RAGEngine):
+    def __init__(
+        self,
+        chain_factory: LLMChainFactory,
+        rag_engine: RAGEngine,
+        max_retries: int = 2,
+        retry_wait_seconds: float = 0.5,
+        parallel_enabled: Optional[bool] = None,
+        max_workers: Optional[int] = None,
+    ) -> None:
         self.chain_factory = chain_factory
         self.rag_engine = rag_engine
+        self.max_retries: int = max(1, max_retries)
+        self.retry_wait_seconds: float = max(0.0, retry_wait_seconds)
+        self.parallel_enabled: bool = (
+            getattr(config, "LLM_PARALLEL_ENABLED", False)
+            if parallel_enabled is None
+            else parallel_enabled
+        )
+        configured_workers = (
+            getattr(config, "LLM_MAX_WORKERS", 2)
+            if max_workers is None
+            else max_workers
+        )
+        self.max_workers: int = max(1, configured_workers)
 
         self.classification_chain = self.chain_factory.get_classification_chain()
         self.likelihood_chain = self.chain_factory.get_likelihood_chain()
         self.impact_chain = self.chain_factory.get_impact_chain()
         self.synthesis_chain = self.chain_factory.get_synthesis_chain()
+
+    def _invoke_with_retry(self, chain: Any, payload: Dict[str, Any]) -> Any:
+        """Invoca una catena LLM con retry automatico su errori transitori."""
+        wait_strategy = (
+            wait_exponential(
+                multiplier=self.retry_wait_seconds,
+                min=self.retry_wait_seconds,
+                max=max(self.retry_wait_seconds * 4, 0.1),
+            )
+            if self.retry_wait_seconds > 0
+            else wait_none()
+        )
+        retrying = Retrying(
+            stop=stop_after_attempt(max(1, self.max_retries)),
+            wait=wait_strategy,
+            reraise=True,
+        )
+        for attempt in retrying:
+            with attempt:
+                return chain.invoke(payload)
+
+    @staticmethod
+    def _select_conservative_mode(scores: List[int]) -> int:
+        """Restituisce la moda conservativa (il valore più alto in caso di pareggio)."""
+        if not scores:
+            raise ValueError("Cannot compute conservative mode of an empty score list.")
+        modes = stat.multimode(scores)
+        return max(modes)
+
+    def _consolidate_dimension(
+        self,
+        threat: str,
+        dimension_name: str,
+        scores: List[int],
+        reasonings: List[str],
+    ) -> Tuple[int, str]:
+        """Consolida punteggi e motivazioni di una dimensione di rischio."""
+        if not scores:
+            raise ValueError(
+                f"No scores available to consolidate for {dimension_name} of '{threat}'."
+            )
+        if len(scores) == 1:
+            return scores[0], reasonings[0]
+        final_score = self._select_conservative_mode(scores)
+        valid_reasons = [r for r, s in zip(reasonings, scores) if s == final_score]
+        final_reasoning = self.synthesize_reasoning(
+            threat, dimension_name, final_score, valid_reasons
+        )
+        return final_score, final_reasoning
 
     def classify_security_measures(
         self, threat: str, assets: str, measures: str
@@ -32,13 +114,14 @@ class RiskAnalyzer:
         try:
             res_class = cast(
                 TypeOfMeasures,
-                self.classification_chain.invoke(
+                self._invoke_with_retry(
+                    self.classification_chain,
                     {
                         "rag_context": rag_context,
                         "threat": threat,
                         "affected_assets": assets,
                         "security_measures": measures,
-                    }
+                    },
                 ),
             )
             measures_lower = measures.lower()
@@ -54,7 +137,9 @@ class RiskAnalyzer:
             mitigative_str = ", ".join(mit_list) if mit_list else "None"
             return preventive_str, mitigative_str
         except Exception as e:
-            print(f"Errore nella classificazione delle misure: {e}")
+            logger.warning(
+                "Errore nella classificazione delle misure per '%s': %s", threat, e
+            )
             return measures, measures
 
     def evaluate_likelihood(
@@ -69,7 +154,8 @@ class RiskAnalyzer:
         try:
             return cast(
                 LikelihoodOutput,
-                self.likelihood_chain.invoke(
+                self._invoke_with_retry(
+                    self.likelihood_chain,
                     {
                         "general_context": general_context,
                         "rag_context": rag_context,
@@ -77,18 +163,14 @@ class RiskAnalyzer:
                         "affected_assets": assets,
                         "security_measures": preventive_measures,
                         "analyst_custom_rules": rules_l,
-                    }
+                    },
                 ),
             )
         except Exception as e:
-            print(f"Errore calcolo Likelihood per '{threat}': {e}")
-            return LikelihoodOutput(
-                historical_frequency_analysis="N/D - Errore elaborazione LLM.",
-                preventive_controls_evaluation="N/D - Errore elaborazione LLM.",
-                ease_of_execution="N/D - Errore elaborazione LLM.",
-                likelihood_reasoning="Errore di calcolo.",
-                likelihood_score=1,
-            )
+            logger.error("Errore calcolo Likelihood per '%s': %s", threat, e)
+            raise RiskEvaluationError(
+                f"Failed to evaluate likelihood for '{threat}': {e}"
+            ) from e
 
     def evaluate_impact(
         self,
@@ -102,7 +184,8 @@ class RiskAnalyzer:
         try:
             return cast(
                 ImpactOutput,
-                self.impact_chain.invoke(
+                self._invoke_with_retry(
+                    self.impact_chain,
                     {
                         "general_context": general_context,
                         "rag_context": rag_context,
@@ -110,18 +193,14 @@ class RiskAnalyzer:
                         "affected_assets": assets,
                         "security_measures": mitigative_measures,
                         "analyst_custom_rules": rules_i,
-                    }
+                    },
                 ),
             )
         except Exception as e:
-            print(f"Errore calcolo Impatto per '{threat}': {e}")
-            return ImpactOutput(
-                worst_case_scenario="N/D - Errore elaborazione LLM.",
-                mitigative_controls_evaluation="N/D - Errore elaborazione LLM.",
-                human_safety_and_business_impact="N/D - Errore elaborazione LLM.",
-                impact_reasoning="Errore di calcolo.",
-                impact_score=1,
-            )
+            logger.error("Errore calcolo Impact per '%s': %s", threat, e)
+            raise RiskEvaluationError(
+                f"Failed to evaluate impact for '{threat}': {e}"
+            ) from e
 
     def synthesize_reasoning(
         self, threat: str, type_score: str, final_score: int, reasonings: List[str]
@@ -130,18 +209,19 @@ class RiskAnalyzer:
         try:
             res = cast(
                 SynthesisOutput,
-                self.synthesis_chain.invoke(
+                self._invoke_with_retry(
+                    self.synthesis_chain,
                     {
                         "threat": threat,
                         "type": type_score,
                         "final_score": final_score,
                         "reasonings": formatted_reasonings,
-                    }
+                    },
                 ),
             )
             return res.synthesized_reasoning
         except Exception as e:
-            print(f"Errore sintesi reasoning per '{threat}': {e}")
+            logger.warning("Errore sintesi reasoning per '%s': %s", threat, e)
             return reasonings[0] if reasonings else "Errore di calcolo nella sintesi."
 
     def evaluate_single_threat(
@@ -154,8 +234,11 @@ class RiskAnalyzer:
         reclassify_measures: bool = True,
         eval_likelihood: bool = True,
         eval_impact: bool = True,
+        raise_on_error: bool = False,
     ) -> ThreatRecord:
         """Valuta una singola minaccia aggiornando e restituendo un oggetto ThreatRecord."""
+        orig_l, orig_i = record.likelihood, record.impact
+
         if reclassify_measures:
             prev_str, mit_str = self.classify_security_measures(
                 record.threat, record.affected_assets, record.security_measures
@@ -181,73 +264,142 @@ class RiskAnalyzer:
             else ""
         )
 
-        l_scores, l_reasons = [], []
-        i_scores, i_reasons = [], []
+        l_scores: List[int] = []
+        l_reasons: List[str] = []
+        i_scores: List[int] = []
+        i_reasons: List[str] = []
+        failed_dimension: Optional[str] = None
 
-        for _ in range(num_iterations):
-            if eval_likelihood:
-                res_l = self.evaluate_likelihood(
-                    record.threat,
-                    record.affected_assets,
-                    prev_str,
-                    rag_context_l,
-                    rules_l,
-                    general_context,
-                )
-                l_scores.append(res_l.likelihood_score)
-                l_reasons.append(res_l.likelihood_reasoning)
+        try:
+            if (
+                self.parallel_enabled
+                and self.max_workers > 1
+                and eval_likelihood
+                and eval_impact
+            ):
+                with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+                    l_futures = [
+                        executor.submit(
+                            self.evaluate_likelihood,
+                            record.threat,
+                            record.affected_assets,
+                            prev_str,
+                            rag_context_l,
+                            rules_l,
+                            general_context,
+                        )
+                        for _ in range(num_iterations)
+                    ]
+                    i_futures = [
+                        executor.submit(
+                            self.evaluate_impact,
+                            record.threat,
+                            record.affected_assets,
+                            mit_str,
+                            rag_context_i,
+                            rules_i,
+                            general_context,
+                        )
+                        for _ in range(num_iterations)
+                    ]
+                    for l_fut in l_futures:
+                        failed_dimension = "likelihood"
+                        res_l = l_fut.result()
+                        l_scores.append(res_l.likelihood_score)
+                        l_reasons.append(res_l.likelihood_reasoning)
+                    for i_fut in i_futures:
+                        failed_dimension = "impact"
+                        res_i = i_fut.result()
+                        i_scores.append(res_i.impact_score)
+                        i_reasons.append(res_i.impact_reasoning)
+            else:
+                for _ in range(num_iterations):
+                    if eval_likelihood:
+                        failed_dimension = "likelihood"
+                        res_l = self.evaluate_likelihood(
+                            record.threat,
+                            record.affected_assets,
+                            prev_str,
+                            rag_context_l,
+                            rules_l,
+                            general_context,
+                        )
+                        l_scores.append(res_l.likelihood_score)
+                        l_reasons.append(res_l.likelihood_reasoning)
 
-            if eval_impact:
-                res_i = self.evaluate_impact(
-                    record.threat,
-                    record.affected_assets,
-                    mit_str,
-                    rag_context_i,
-                    rules_i,
-                    general_context,
+                    if eval_impact:
+                        failed_dimension = "impact"
+                        res_i = self.evaluate_impact(
+                            record.threat,
+                            record.affected_assets,
+                            mit_str,
+                            rag_context_i,
+                            rules_i,
+                            general_context,
+                        )
+                        i_scores.append(res_i.impact_score)
+                        i_reasons.append(res_i.impact_reasoning)
+        except RiskEvaluationError as err:
+            if raise_on_error:
+                raise
+            logger.error(
+                "Valutazione LLM fallita per '%s' (%s); punteggi originali preservati: %s",
+                record.threat,
+                failed_dimension or "unknown",
+                err,
+            )
+            record.likelihood = orig_l
+            record.impact = orig_i
+            record.risk_factor = orig_l * orig_i
+            error_reasoning = f"[ERRORE VALUTAZIONE LLM] {err}"
+            if failed_dimension == "likelihood":
+                record.likelihood_reasoning = error_reasoning
+            elif failed_dimension == "impact":
+                record.impact_reasoning = error_reasoning
+            else:
+                if eval_likelihood:
+                    record.likelihood_reasoning = error_reasoning
+                if eval_impact:
+                    record.impact_reasoning = error_reasoning
+
+            if hasattr(record, "status"):
+                eval_status_enum = getattr(models, "EvaluationStatus", None)
+                record.status = (
+                    getattr(eval_status_enum, "ERROR", "ERROR")
+                    if eval_status_enum is not None
+                    else "ERROR"
                 )
-                i_scores.append(res_i.impact_score)
-                i_reasons.append(res_i.impact_reasoning)
+            if hasattr(record, "error_message"):
+                record.error_message = str(err)
+            return record
 
         if eval_likelihood:
-            if num_iterations == 1:
-                final_l_score = l_scores[0]
-                final_l_reasoning = l_reasons[0]
-            else:
-                try:
-                    final_l_score = stat.mode(l_scores)
-                except stat.StatisticsError:
-                    final_l_score = l_scores[0] if l_scores else 1
-                valid_l_reasons = [
-                    r for r, s in zip(l_reasons, l_scores) if s == final_l_score
-                ]
-                final_l_reasoning = self.synthesize_reasoning(
-                    record.threat, "Likelihood", final_l_score, valid_l_reasons
-                )
+            final_l_score, final_l_reasoning = self._consolidate_dimension(
+                record.threat, "Likelihood", l_scores, l_reasons
+            )
             record.likelihood = final_l_score
             record.likelihood_reasoning = final_l_reasoning
 
         if eval_impact:
-            if num_iterations == 1:
-                final_i_score = i_scores[0]
-                final_i_reasoning = i_reasons[0]
-            else:
-                try:
-                    final_i_score = stat.mode(i_scores)
-                except stat.StatisticsError:
-                    final_i_score = i_scores[0] if i_scores else 1
-                valid_i_reasons = [
-                    r for r, s in zip(i_reasons, i_scores) if s == final_i_score
-                ]
-                final_i_reasoning = self.synthesize_reasoning(
-                    record.threat, "Impact", final_i_score, valid_i_reasons
-                )
+            final_i_score, final_i_reasoning = self._consolidate_dimension(
+                record.threat, "Impact", i_scores, i_reasons
+            )
             record.impact = final_i_score
             record.impact_reasoning = final_i_reasoning
 
         record.risk_factor = record.likelihood * record.impact
         record.preventive_measures = prev_str
         record.mitigative_measures = mit_str
+
+        if hasattr(record, "status"):
+            eval_status_enum = getattr(models, "EvaluationStatus", None)
+            record.status = (
+                getattr(eval_status_enum, "EVALUATED", "EVALUATED")
+                if eval_status_enum is not None
+                else "EVALUATED"
+            )
+        if hasattr(record, "error_message"):
+            record.error_message = None
 
         return record
 
@@ -258,15 +410,22 @@ class RiskAnalyzer:
         rules_l: str,
         rules_i: str,
         num_iterations: int = 1,
+        raise_on_error: bool = False,
+        progress_callback: Optional[Callable[[int, int, ThreatRecord], None]] = None,
     ) -> List[ThreatRecord]:
         """Valuta una lista completa di oggetti ThreatRecord."""
-        return [
-            self.evaluate_single_threat(
+        total = len(threat_list)
+        results: List[ThreatRecord] = []
+        for idx, record in enumerate(threat_list):
+            evaluated_record = self.evaluate_single_threat(
                 record=record,
                 general_context=general_context,
                 rules_l=rules_l,
                 rules_i=rules_i,
                 num_iterations=num_iterations,
+                raise_on_error=raise_on_error,
             )
-            for record in threat_list
-        ]
+            results.append(evaluated_record)
+            if progress_callback is not None:
+                progress_callback(idx + 1, total, evaluated_record)
+        return results
