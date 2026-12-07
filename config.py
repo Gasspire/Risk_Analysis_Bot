@@ -119,6 +119,10 @@ class Settings(BaseSettings):
         default="./sessions",
         validation_alias=AliasChoices("SESSIONS_DIR"),
     )
+    workspaces_dir: str = Field(
+        default="./workspaces",
+        validation_alias=AliasChoices("WORKSPACES_DIR"),
+    )
     chats_dir: str = Field(
         default="./chats",
         validation_alias=AliasChoices("CHATS_DIR"),
@@ -200,5 +204,6 @@ LLM_REQUEST_TIMEOUT: float = settings.llm_request_timeout
 LLM_PARALLEL_ENABLED: bool = settings.llm_parallel_enabled
 LLM_MAX_WORKERS: int = settings.llm_max_workers
 SESSIONS_DIR: str = settings.sessions_dir
+WORKSPACES_DIR: str = settings.workspaces_dir
 RAG_SCORE_THRESHOLD: float = settings.rag_score_threshold
 LOG_LEVEL: str = settings.log_level
