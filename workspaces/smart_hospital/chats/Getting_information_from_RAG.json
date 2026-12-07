@@ -22,5 +22,13 @@
   {
     "role": "assistant",
     "content": "Based on the provided Knowledge Base Context, it appears that the hospital treats various medical conditions, but specifically mentions cancer treatment through the use of radiotherapy equipment. This suggests that the hospital has a specialized oncology department or unit that provides cancer treatment services."
+  },
+  {
+    "role": "user",
+    "content": "Which patients do the Hospital treat?\n\n"
+  },
+  {
+    "role": "assistant",
+    "content": "Based on the provided Knowledge Base Context, the hospital treats patients with various medical conditions, including those with chronic or recurring conditions, such as:\n\n* Diabetes\n* Cardiac diseases\n* Pulmonary diseases\n\nThese patients are likely monitored remotely through the Remote Patient Monitoring (RPM) system, which allows healthcare providers to monitor patients' biometric data directly from their homes."
   }
 ]

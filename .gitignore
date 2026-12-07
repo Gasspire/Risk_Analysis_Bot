@@ -32,6 +32,13 @@ knowledge_base/
 !chats/.gitkeep
 *.sqlite3
 *.db
+session_backup.json
+sessions/
+*.corrupt*
+.coverage
+coverage.xml
+htmlcov/
+.pytest_cache/
 
 # Environment variables & secrets
 .env
@@ -50,3 +57,8 @@ ehthumbs.db
 Desktop.ini
 $RECYCLE.BIN/
 .DS_Store
+
+# Local agent plans & task specs
+ACTION_PLAN.md
+tasks/
+

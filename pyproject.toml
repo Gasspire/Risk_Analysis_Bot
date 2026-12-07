@@ -1,10 +1,26 @@
+[project]
+name = "risk-analysis-bot"
+version = "0.2.0"
+description = "Interactive Cyber & Physical Risk Assessment Copilot (ISO/IEC 27005)"
+readme = "README.md"
+requires-python = ">=3.10"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
 
 [tool.coverage.run]
-source = ["core", "llm_handler", "storage", "models", "config"]
-omit = ["app.py", "tests/*"]
+source = ["."]
+omit = [
+    "app.py",
+    "tests/*",
+    "ui/__init__.py",
+    "ui/sidebar.py",
+    "ui/tab_*.py",
+    ".venv/*",
+    "venv/*",
+    "setup.py",
+]
 
 [tool.coverage.report]
 show_missing = true
@@ -18,5 +34,7 @@ extend-exclude = '''
   | etc
   | share
   | chroma_db
+  | \.venv
+  | venv
 )/
 '''

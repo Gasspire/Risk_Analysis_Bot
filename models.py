@@ -1,13 +1,24 @@
 from enum import Enum
-from typing import List, Dict, Any, Optional
-from pydantic import BaseModel, Field, field_validator
+from typing import Annotated, Any, Dict, List, Literal, Optional
+from pydantic import BaseModel, Field, StringConstraints, model_validator
+
+NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class BotStateEnum(str, Enum):
     IDLE = "IDLE"
     AWAITING_THREAT_DETAILS = "AWAITING_THREAT_DETAILS"
+    AWAITING_THREAT_CONFIRMATION = "AWAITING_THREAT_CONFIRMATION"
     AWAITING_THREAT_SELECTION = "AWAITING_THREAT_SELECTION"
     DISCUSSING_THREAT = "DISCUSSING_THREAT"
+
+
+class EvaluationStatus(str, Enum):
+    """Stato esplicito di valutazione di un record di minaccia."""
+
+    PENDING = "PENDING"
+    EVALUATED = "EVALUATED"
+    ERROR = "ERROR"
 
 
 class IntentType(str, Enum):
@@ -31,21 +42,65 @@ class IntentOutput(BaseModel):
 
 
 class ThreatRecord(BaseModel):
-    id: str
-    threat: str
-    affected_assets: str
-    security_measures: str
+    """Rappresenta una singola minaccia con i relativi punteggi e stato di valutazione."""
+
+    id: NonEmptyStr
+    threat: NonEmptyStr
+    affected_assets: NonEmptyStr
+    security_measures: NonEmptyStr
     preventive_measures: str = "Non ancora classificate"
     mitigative_measures: str = "Non ancora classificate"
-    likelihood: int = 1
-    impact: int = 1
-    risk_factor: int = 1
+    likelihood: int = Field(default=1, ge=1, le=5)
+    impact: int = Field(default=1, ge=1, le=5)
+    risk_factor: int = Field(default=1, ge=1, le=25)
     likelihood_reasoning: str = "Da valutare."
     impact_reasoning: str = "Da valutare."
+    status: EvaluationStatus = Field(default=EvaluationStatus.PENDING)
+    error_message: Optional[str] = Field(default=None)
+
+    @model_validator(mode="after")
+    def _sync_risk_factor(self) -> "ThreatRecord":
+        """Garantisce l'invariante di dominio risk_factor == likelihood * impact."""
+        self.risk_factor = self.likelihood * self.impact
+        return self
+
+    def update_scores(
+        self,
+        likelihood: Optional[int] = None,
+        impact: Optional[int] = None,
+        status: Optional[EvaluationStatus] = None,
+        clear_error: bool = False,
+    ) -> "ThreatRecord":
+        """Aggiorna in modo validato e atomico i punteggi e lo stato della minaccia."""
+        for field_name, value in (("likelihood", likelihood), ("impact", impact)):
+            if value is not None:
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, int)
+                    or not (1 <= value <= 5)
+                ):
+                    raise ValueError(
+                        f"{field_name} deve essere un intero compreso tra 1 e 5, ricevuto: {value!r}"
+                    )
+
+        if likelihood is not None:
+            self.likelihood = likelihood
+        if impact is not None:
+            self.impact = impact
+        self.risk_factor = self.likelihood * self.impact
+
+        if status is not None:
+            self.status = status
+        if clear_error:
+            self.error_message = None
+
+        return self
 
 
 class ExtractedAssetRecord(BaseModel):
-    name: str = Field(description="The canonical name of the protectable asset.")
+    name: NonEmptyStr = Field(
+        description="The canonical name of the protectable asset."
+    )
     description: str = Field(
         default="Descrizione non disponibile.",
         description="A concise 1-2 sentence description of the asset's role and function based strictly on the system documents.",
@@ -65,11 +120,12 @@ class SessionStateData(BaseModel):
     general_context: str = ""
     custom_rules_likelihood: str = ""
     custom_rules_impact: str = ""
-    num_iterations: int = 1
+    num_iterations: int = Field(default=1, ge=1, le=10)
+    asset_extraction_mode: Literal["contextual", "clustering"] = "contextual"
 
 
 class MeasureAnalysis(BaseModel):
-    measure_name: str = Field(
+    measure_name: NonEmptyStr = Field(
         description="The exact name of the security measure from the input."
     )
     is_preventive: bool = Field(
@@ -102,11 +158,14 @@ class ImpactOutput(BaseModel):
     human_safety_and_business_impact: str = Field(
         description="Assess the specific consequences on human life, physical property, data confidentiality, and organizational continuity based on the mitigated worst-case scenario."
     )
-    impact_reasoning: str = Field(
+    impact_reasoning: NonEmptyStr = Field(
         description="A concise summary (max 60 words) combining the previous three points to justify the final impact level."
     )
     impact_score: int = Field(
-        description="Integer value from 1 to 5 representing the final impact score based strictly on the scales."
+        ...,
+        ge=1,
+        le=5,
+        description="Integer value from 1 to 5 representing the final impact score based strictly on the scales.",
     )
 
 
@@ -120,16 +179,19 @@ class LikelihoodOutput(BaseModel):
     ease_of_execution: str = Field(
         description="Assess how easily the threat can materialize given the specific environment and remaining vulnerabilities."
     )
-    likelihood_reasoning: str = Field(
+    likelihood_reasoning: NonEmptyStr = Field(
         description="A concise summary (max 60 words) combining the previous three points to justify the final likelihood level."
     )
     likelihood_score: int = Field(
-        description="Integer value from 1 to 5 representing the final likelihood score based strictly on the scales."
+        ...,
+        ge=1,
+        le=5,
+        description="Integer value from 1 to 5 representing the final likelihood score based strictly on the scales.",
     )
 
 
 class SynthesisOutput(BaseModel):
-    synthesized_reasoning: str = Field(
+    synthesized_reasoning: NonEmptyStr = Field(
         description="A coherent, single reasoning of max 80 words that strictly justifies the provided Final Score, ignoring conflicting information."
     )
 

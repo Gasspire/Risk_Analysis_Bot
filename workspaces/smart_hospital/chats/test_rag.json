@@ -1,0 +1,18 @@
+[
+  {
+    "role": "user",
+    "content": "What's the meaning of harm to individuals? "
+  },
+  {
+    "role": "assistant",
+    "content": "According to the Knowledge Base Context, harm to individuals refers to:\n\n\"Injury or loss of life; Physical or psychological mistreatment; Identity theft; Loss of Personally Identifiable Information; Damage to image or reputation.\"\n\nThis definition is sourced from [Source: nist_impacts_description.txt]."
+  },
+  {
+    "role": "user",
+    "content": "What's the meaning of harm to individuals?\n\n"
+  },
+  {
+    "role": "assistant",
+    "content": "According to the Knowledge Base Context, harm to individuals refers to:\n\n\"Injury or loss of life; Physical or psychological mistreatment; Identity theft; Loss of Personally Identifiable Information; Damage to image or reputation.\"\n\nThis definition is sourced from [Source: nist_impacts_description.txt]."
+  }
+]

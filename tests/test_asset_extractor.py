@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+import time
 from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
@@ -7,6 +9,7 @@ from models import (
     AssetDescriptionsOutput,
     ExtractedAssetRecord,
 )
+from core.asset_extraction import AssetDeduplicator, SystemDocumentStore
 from core.asset_extractor import AssetExtractor, SemanticCluster
 
 
@@ -238,3 +241,286 @@ def test_select_dedup_snippets_descriptions_and_pipeline(tmp_path):
     )
     assert pipe_res.candidate_terms_count > 0
     assert len(pipe_res.described_assets) >= 1
+    assert pipe_res.extraction_mode == "clustering"
+
+
+def test_delete_document_and_path_security(tmp_path):
+    extractor, _, _ = _make_extractor(tmp_path)
+
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("sensitive external content", encoding="utf-8")
+
+    extractor.save_uploaded_documents(
+        [{"content": "Internal architecture notes.", "source_name": "internal.txt"}]
+    )
+    assert extractor.list_documents() == ["internal.txt"]
+
+    assert extractor.delete_document("internal.txt") is True
+    assert extractor.list_documents() == []
+    assert extractor.delete_document("missing.txt") is False
+    assert extractor.delete_document("") is False
+
+    assert extractor.delete_document("../outside.txt") is False
+    assert extractor.delete_document(str(outside_file)) is False
+    assert outside_file.exists()
+
+    store = SystemDocumentStore(str(tmp_path / "docs"))
+    saved = store.save_uploaded_documents(
+        [{"content": "Safe content", "source_name": "../../escaped_name.md"}]
+    )
+    assert saved == 1
+    assert store.list_documents() == ["escaped_name.md"]
+    assert not (tmp_path / "escaped_name.md").exists()
+
+
+def test_contextual_mode_end_to_end_italian(tmp_path):
+    extractor, mock_emb, mock_factory = _make_extractor(tmp_path)
+
+    mock_llm = MagicMock()
+    mock_structured = MagicMock()
+    mock_structured.return_value = AssetDescriptionsOutput(
+        assets=[
+            ExtractedAssetRecord(
+                name="server PACS",
+                description="Descrizione non disponibile.",
+            ),
+            ExtractedAssetRecord(
+                name="Server PACS",
+                description="Server clinico che archivia e gestisce le immagini diagnostiche.",
+            ),
+            ExtractedAssetRecord(
+                name="firewall perimetrale",
+                description="Apparato di sicurezza che protegge la rete clinica dall'esterno.",
+            ),
+            ExtractedAssetRecord(
+                name="Perimetral Firewall",
+                description="Breve.",
+            ),
+        ]
+    )
+    mock_llm.with_structured_output.return_value = mock_structured
+    mock_factory.get_llm.return_value = mock_llm
+
+    # 3 nomi unici dopo deduplicazione lessicale: "server PACS", "firewall perimetrale", "Perimetral Firewall"
+    # "firewall perimetrale" e "Perimetral Firewall" sono semanticamente duplicati (sim >= 0.86)
+    mock_emb.embed_documents.return_value = [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.02, 0.99, 0.0],
+    ]
+
+    italian_text = (
+        "Il server PACS archivia le immagini diagnostiche dietro il firewall perimetrale "
+        "nella VLAN clinica dedicata."
+    )
+    res = extractor.extract_assets_pipeline(
+        extra_text=italian_text,
+        general_context="Infrastruttura ospedaliera",
+        mode="contextual",
+    )
+
+    assert res.extraction_mode == "contextual"
+    assert res.candidate_terms_count == 4
+    assert res.clusters_after_merge == 1
+    assert res.final_assets == ["server PACS", "firewall perimetrale"]
+    assert len(res.described_assets) == 2
+    assert (
+        res.described_assets[0].description
+        == "Server clinico che archivia e gestisce le immagini diagnostiche."
+    )
+    assert (
+        res.described_assets[1].description
+        == "Apparato di sicurezza che protegge la rete clinica dall'esterno."
+    )
+
+
+def test_contextual_mode_empty_text_and_llm_error_resilience(tmp_path):
+    extractor, _, mock_factory = _make_extractor(tmp_path)
+
+    empty_res = extractor.extract_assets_pipeline(extra_text="   ", mode="contextual")
+    assert empty_res.extraction_mode == "contextual"
+    assert empty_res.final_assets == []
+
+    mock_llm = MagicMock()
+    mock_structured = MagicMock(side_effect=RuntimeError("Ollama timeout"))
+    mock_llm.with_structured_output.return_value = mock_structured
+    mock_factory.get_llm.return_value = mock_llm
+
+    err_res = extractor.extract_assets_pipeline(
+        extra_text="Il server PACS gestisce i referti.", mode="contextual"
+    )
+    assert err_res.extraction_mode == "contextual"
+    assert err_res.final_assets == []
+    assert err_res.clusters_after_merge == 1
+
+
+def test_extract_assets_pipeline_invalid_mode_raises(tmp_path):
+    extractor, _, _ = _make_extractor(tmp_path)
+    with pytest.raises(ValueError, match="unknown_mode"):
+        extractor.extract_assets_pipeline(extra_text="test", mode="unknown_mode")
+
+
+def test_asset_deduplicator_fallback_without_spacy_and_semantic_records():
+    def _fake_embeddings(terms):
+        mapping = {
+            "API Gateways": [1.0, 0.0],
+            "Firewall Perimetrale": [0.0, 1.0],
+            "Perimeter Firewall": [0.01, 0.999],
+        }
+        return np.asarray([mapping[t] for t in terms], dtype=np.float32)
+
+    def _failing_nlp():
+        raise RuntimeError("spaCy non disponibile")
+
+    dedup = AssetDeduplicator(
+        compute_embeddings_fn=_fake_embeddings,
+        nlp_loader=_failing_nlp,
+    )
+
+    # Deduplicazione nomi con fallback leggero (senza spaCy): "API Gateways" == "api gateway"
+    deduped_names = dedup.deduplicate_names(
+        ["API Gateways", "api gateway!", "Firewall Perimetrale", "Perimeter Firewall"],
+        semantic_threshold=0.90,
+        use_spacy=True,
+    )
+    assert deduped_names == ["API Gateways", "Firewall Perimetrale"]
+
+    # Deduplicazione record preservando la descrizione migliore sia su duplicato lessicale che semantico
+    records = [
+        ExtractedAssetRecord(
+            name="API Gateways", description="Descrizione non disponibile."
+        ),
+        ExtractedAssetRecord(
+            name="api gateway",
+            description="Espone le API REST pubbliche con autenticazione OAuth2.",
+        ),
+        ExtractedAssetRecord(
+            name="Firewall Perimetrale", description="Breve descrizione."
+        ),
+        ExtractedAssetRecord(
+            name="Perimeter Firewall",
+            description="Apparato di sicurezza che filtra tutto il traffico nord-sud verso la DMZ.",
+        ),
+    ]
+    deduped_records = dedup.deduplicate_records(
+        records, semantic_threshold=0.90, use_spacy=False
+    )
+    assert len(deduped_records) == 2
+    assert deduped_records[0].name == "API Gateways"
+    assert (
+        deduped_records[0].description
+        == "Espone le API REST pubbliche con autenticazione OAuth2."
+    )
+    assert deduped_records[1].name == "Firewall Perimetrale"
+    assert (
+        deduped_records[1].description
+        == "Apparato di sicurezza che filtra tutto il traffico nord-sud verso la DMZ."
+    )
+
+
+def test_workspace_isolation_and_cp1252_decoding(tmp_path):
+    base_docs = tmp_path / "docs"
+    store_a = SystemDocumentStore(str(base_docs), workspace_id="ws-alpha")
+    store_b = SystemDocumentStore(str(base_docs), workspace_id="ws-beta")
+
+    assert (
+        store_a.save_uploaded_documents(
+            [{"content": "Alpha server only.", "source_name": "alpha.txt"}]
+        )
+        == 1
+    )
+    assert (
+        store_b.save_uploaded_documents(
+            [{"content": "Beta server only.", "source_name": "beta.txt"}]
+        )
+        == 1
+    )
+
+    assert store_a.list_documents() == ["alpha.txt"]
+    assert store_b.list_documents() == ["beta.txt"]
+    assert store_a.delete_document("beta.txt") is False
+    assert store_b.list_documents() == ["beta.txt"]
+
+    cp1252_path = base_docs / "ws-alpha" / "italian_cp1252.txt"
+    cp1252_path.write_bytes("Gestione attività critiche.".encode("cp1252"))
+    loaded_a = store_a.load_documents_text()
+    assert "attività" in loaded_a
+    assert "Beta server only." not in loaded_a
+
+    with patch("core.asset_extractor.OllamaEmbeddings"):
+        ext_a = AssetExtractor(
+            chain_factory=MagicMock(),
+            docs_dir=str(base_docs),
+            workspace_id="ws-alpha",
+        )
+        assert "alpha.txt" in ext_a.list_documents()
+        assert "beta.txt" not in ext_a.list_documents()
+
+
+def test_extract_relevant_snippets_skips_oversized_first_paragraph():
+    long_para = "firewall " + ("x" * 200)
+    short_para = "firewall protects the core database."
+    full_text = f"{long_para}\n\n{short_para}"
+
+    snippets = AssetExtractor._extract_relevant_snippets(
+        full_text=full_text, batch_assets=["firewall"], max_chars=80
+    )
+    assert snippets == short_para
+
+
+def test_get_nlp_thread_safety(tmp_path):
+    extractor, _, _ = _make_extractor(tmp_path)
+    extractor.spacy_model = "test_shared_spacy_model"
+    AssetExtractor._SHARED_NLP_CACHE.pop("test_shared_spacy_model", None)
+    fake_nlp = MagicMock()
+    load_calls = 0
+
+    def _slow_spacy_load(_model_name):
+        nonlocal load_calls
+        time.sleep(0.02)
+        load_calls += 1
+        return fake_nlp
+
+    try:
+        with patch("core.asset_extractor.spacy.load", side_effect=_slow_spacy_load):
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(lambda _: extractor._get_nlp(), range(8)))
+
+        assert load_calls == 1
+        assert all(res is fake_nlp for res in results)
+    finally:
+        AssetExtractor._SHARED_NLP_CACHE.pop("test_shared_spacy_model", None)
+
+
+def test_contextual_strategy_uses_factory_chain_and_retries(tmp_path):
+    from core.llm_chains import LLMChainFactory
+
+    with patch("core.asset_extractor.OllamaEmbeddings") as mock_emb_cls:
+        mock_emb = MagicMock()
+        mock_emb.embed_documents.return_value = [[1.0, 0.0]]
+        mock_emb_cls.return_value = mock_emb
+
+        mock_factory = MagicMock(spec=LLMChainFactory)
+        mock_chain = MagicMock()
+        mock_chain.invoke.side_effect = [
+            RuntimeError("Transient error"),
+            AssetDescriptionsOutput(
+                assets=[
+                    ExtractedAssetRecord(
+                        name="Core Router",
+                        description="Instrada il traffico di dorsale.",
+                    )
+                ]
+            ),
+        ]
+        mock_factory.get_contextual_asset_extraction_chain.return_value = mock_chain
+
+        extractor = AssetExtractor(
+            chain_factory=mock_factory, docs_dir=str(tmp_path / "docs")
+        )
+        res = extractor.extract_assets_pipeline(
+            extra_text="Il Core Router gestisce il traffico.", mode="contextual"
+        )
+        mock_factory.get_contextual_asset_extraction_chain.assert_called_once()
+        assert mock_chain.invoke.call_count == 2
+        assert res.final_assets == ["Core Router"]

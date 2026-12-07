@@ -1,5 +1,7 @@
+import logging
 from typing import Tuple, Optional, cast
 from models import SessionStateData, BotStateEnum, IntentOutput, IntentType
+import prompt
 from core.rag_engine import RAGEngine
 from core.risk_analyzer import RiskAnalyzer
 from core.llm_chains import LLMChainFactory
@@ -12,6 +14,8 @@ from llm_handler.handlers import (
     handle_discuss_modify,
     handle_asset_extract,
 )
+
+logger = logging.getLogger(__name__)
 
 
 CANCEL_PHRASES = {
@@ -110,13 +114,15 @@ class RiskAgentExecutor:
     def process_message(
         self, user_input: str, state: SessionStateData
     ) -> Tuple[str, SessionStateData]:
-        has_pending = (
-            state.pending_threat is not None
-        )  # Controllo se c'è una minaccia in sospeso
+        has_pending = (state.pending_threat is not None) or (
+            state.bot_state
+            in (
+                BotStateEnum.AWAITING_THREAT_DETAILS,
+                BotStateEnum.AWAITING_THREAT_CONFIRMATION,
+            )
+        )
         has_pending_selection = bool(state.pending_discussion_candidates)
-        has_active_discussion = (
-            state.active_threat_id is not None
-        )  # Controllo se ci sono discussioni attive
+        has_active_discussion = state.active_threat_id is not None
 
         if (
             has_pending or has_pending_selection or has_active_discussion
@@ -128,31 +134,25 @@ class RiskAgentExecutor:
             )
             return output_text, updated_state
 
-        try:
-            intent_res: IntentOutput = cast(
-                IntentOutput,
-                self.intent_chain.invoke(
-                    {"input": user_input}
-                ),  # Invoco il riconoscitore di intenti
-            )
-            intent = intent_res.intent  # prendo l'intento
-            entities = (
-                intent_res.extracted_entities or {}
-            )  # prendo le eventuali entità estratte
-
-        except Exception as e:
-            print(f"Routing error: {e}")
-            intent = IntentType.UNKNOWN
-            entities = {}
-
-        if (
-            has_pending
-        ):  # se c'è una minaccia in sospeso, assegna l'intento di analisi singola
+        if has_pending:
             intent = IntentType.SINGLE_THREAT_ANALYSIS
-        elif (
-            has_pending_selection or has_active_discussion
-        ):  # se c'è una selezione o discussione attiva, assegna l'intento di discussione
+            entities: dict = {}
+        elif has_pending_selection or has_active_discussion:
             intent = IntentType.DISCUSS_MODIFY
+            entities = {}
+        else:
+            try:
+                sanitize = getattr(prompt, "sanitize_xml_content", lambda t, **kw: t)
+                intent_res: IntentOutput = cast(
+                    IntentOutput,
+                    self.intent_chain.invoke({"input": sanitize(user_input)}),
+                )
+                intent = intent_res.intent
+                entities = intent_res.extracted_entities or {}
+            except Exception as e:
+                logger.error("Routing error: %s", e)
+                intent = IntentType.UNKNOWN
+                entities = {}
 
         # In base all'intento, scelgo l'handler
         if intent == IntentType.SINGLE_THREAT_ANALYSIS:
