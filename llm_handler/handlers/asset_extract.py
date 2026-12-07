@@ -13,9 +13,11 @@ def handle_asset_extract(
 ) -> Tuple[str, SessionStateData]:
     """Estrae gli asset proteggibili dalla documentazione e li unisce allo stato senza duplicati."""
     selected_mode = getattr(state, "asset_extraction_mode", "contextual")
+    has_docs = bool(asset_extractor.list_documents())
+    extra_text = "" if has_docs else state.general_context
     try:
         res = asset_extractor.extract_assets_pipeline(
-            extra_text=state.general_context,
+            extra_text=extra_text,
             general_context=state.general_context,
             mode=selected_mode,
         )

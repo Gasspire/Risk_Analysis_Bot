@@ -7,7 +7,7 @@ from core.risk_analyzer import RiskAnalyzer
 from llm_handler.formatting import get_risk_indicator
 from llm_handler.handlers.common import clean_optional_str, invoke_structured_prompt
 from llm_handler.handlers.schemas import StateExtractionSchema
-from models import BotStateEnum, SessionStateData, ThreatRecord
+from models import BotStateEnum, EvaluationStatus, SessionStateData, ThreatRecord
 
 _NO_MEASURES_PHRASES = {
     "none",
@@ -130,6 +130,22 @@ def _execute_single_threat_analysis(
         num_iterations=state.num_iterations,
     )
     state.assessment_results.append(evaluated_record)
+
+    if getattr(evaluated_record, "status", None) == EvaluationStatus.ERROR:
+        err_detail = (
+            getattr(evaluated_record, "error_message", None)
+            or "Unknown evaluation error."
+        )
+        report = (
+            f"### Threat Analysis Failed\n\n"
+            f"- **Threat:** {evaluated_record.threat}\n"
+            f"- **Affected Assets:** {evaluated_record.affected_assets}\n"
+            f"- **Security Measures:** {evaluated_record.security_measures}\n"
+            f"- **Status:** ⚠️ **ERROR**\n"
+            f"- **Error Details:** {err_detail}\n\n"
+            f"The threat evaluation encountered an error and could not be completed."
+        )
+        return report, state
 
     icon, label = get_risk_indicator(evaluated_record.risk_factor)
     report = (

@@ -7,13 +7,33 @@ from core.risk_analyzer import RiskAnalyzer
 from llm_handler.formatting import get_risk_indicator
 from llm_handler.handlers.common import clean_optional_str, invoke_structured_prompt
 from llm_handler.handlers.schemas import ReevaluateExtractionSchema
-from models import SessionStateData, ThreatRecord
+from models import EvaluationStatus, SessionStateData, ThreatRecord
 
 _NUMERIC_FILTER_PATTERN = re.compile(
-    r"\b(impact|impatto|likelihood|probabilit[aà]|verosimiglianza|risk_factor|risk\s+factor|fattore\s+di\s+rischio)\b"
+    r"\b(impact|impatto|likelihood|probabilit[aà]|verosimiglianza|risk_factor|risk\s+factor|fattore\s+di\s+rischio|rischio)\b"
     r"\s*(>=|<=|==|=|>|<)\s*(\d+)",
     flags=re.IGNORECASE,
 )
+
+_FILTER_STOPWORDS = {
+    "di",
+    "da",
+    "in",
+    "su",
+    "il",
+    "la",
+    "le",
+    "lo",
+    "un",
+    "of",
+    "to",
+    "on",
+    "at",
+    "by",
+    "or",
+    "an",
+    "is",
+}
 
 _KNOWN_FILTER_FIELDS = {
     "affected_assets",
@@ -111,15 +131,25 @@ def handle_reevaluate_filtered(
     filter_value = _resolve_filter_keyword(entities, extracted_filter_kw)
     filter_condition = clean_optional_str(entities.get("filter_condition")) or ""
 
-    matched_records: List[ThreatRecord] = []
-
+    keywords: List[str] = []
     if filter_value:
         keywords = [
-            k.strip().lower()
-            for k in filter_value.replace(",", " ").split()
-            if len(k.strip()) > 2
+            cleaned_k
+            for raw_k in filter_value.replace(",", " ").split()
+            if len(cleaned_k := raw_k.strip().lower()) >= 2
+            and cleaned_k not in _FILTER_STOPWORDS
         ]
-        matched_records = [
+
+    numeric_expr = ""
+    if filter_condition:
+        numeric_expr = filter_condition
+    elif user_input and _NUMERIC_FILTER_PATTERN.search(user_input):
+        numeric_expr = user_input
+
+    matched_records: List[ThreatRecord] = []
+
+    if keywords:
+        keyword_matches = [
             r
             for r in state.assessment_results
             if any(
@@ -129,18 +159,16 @@ def handle_reevaluate_filtered(
                 for k in keywords
             )
         ]
-
-    if not matched_records and filter_condition:
-        matched_records = filter_threats_by_condition(
-            state.assessment_results, filter_condition
+        matched_records = (
+            filter_threats_by_condition(keyword_matches, numeric_expr)
+            if numeric_expr
+            else keyword_matches
         )
-
-    if not matched_records and user_input:
+    elif numeric_expr:
         matched_records = filter_threats_by_condition(
-            state.assessment_results, user_input
+            state.assessment_results, numeric_expr
         )
-
-    if not matched_records and user_input:
+    elif user_input:
         user_lower = user_input.lower()
         for record in state.assessment_results:
             if (
@@ -189,6 +217,14 @@ def handle_reevaluate_filtered(
         f"### Re-evaluation Completed ({len(updated_subset)} threats re-assessed)\n"
     ]
     for record in updated_subset:
+        if getattr(record, "status", None) == EvaluationStatus.ERROR:
+            err_detail = getattr(record, "error_message", None)
+            detail_suffix = f" — {err_detail}" if err_detail else ""
+            summary_lines.append(
+                f"- ⚠️ **{record.threat}** | Status: **ERROR**{detail_suffix}"
+            )
+            continue
+
         icon, label = get_risk_indicator(record.risk_factor)
         summary_lines.append(
             f"- {icon} **{record.threat}** | Likelihood: {record.likelihood}/5 | Impact: {record.impact}/5 | **Risk Factor: {record.risk_factor}/25 ({label})**"

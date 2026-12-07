@@ -5,6 +5,7 @@ from langchain_core.output_parsers import JsonOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel
 
+import prompt
 from core.llm_chains import LLMChainFactory
 
 logger = logging.getLogger(__name__)
@@ -61,19 +62,32 @@ def invoke_structured_prompt(
     schema_cls: Type[T],
 ) -> Optional[T]:
     """Invoca un prompt di sistema validando l'output con il modello Pydantic specificato."""
+    human_template = getattr(
+        prompt, "HUMAN_PROMPT_USER_INPUT", "<user_input>\n{input}\n</user_input>"
+    )
     prompt_tmpl = ChatPromptTemplate.from_messages(
         [
             ("system", system_prompt),
-            ("human", "{input}"),
+            ("human", human_template),
         ]
     )
-    llm = chain_factory.get_llm(json_format=True)
+
+    safe_payload = dict(payload)
+    sanitize_fn = getattr(prompt, "sanitize_xml_content", None)
+    if (
+        callable(sanitize_fn)
+        and "input" in safe_payload
+        and isinstance(safe_payload["input"], str)
+    ):
+        safe_payload["input"] = sanitize_fn(safe_payload["input"])
+
+    llm = chain_factory.get_llm()
 
     if hasattr(llm, "with_structured_output"):
         try:
             structured_llm = llm.with_structured_output(schema_cls)
             chain = prompt_tmpl | structured_llm
-            raw = chain.invoke(payload)
+            raw = chain.invoke(safe_payload)
             validated = _validate_schema_output(raw, schema_cls)
             if validated is not None:
                 return validated
@@ -85,8 +99,9 @@ def invoke_structured_prompt(
             )
 
     try:
-        chain = prompt_tmpl | llm | JsonOutputParser()
-        raw = chain.invoke(payload)
+        json_llm = chain_factory.get_llm(json_format=True)
+        chain = prompt_tmpl | json_llm | JsonOutputParser()
+        raw = chain.invoke(safe_payload)
         validated = _validate_schema_output(raw, schema_cls)
         if validated is not None:
             return validated

@@ -855,3 +855,270 @@ def test_handle_discuss_modify_assets_and_measures_reassessment(
     assert analyzer.evaluate_single_threat.call_count == 4
     assert state.assessment_results[0].preventive_measures == "Anti-Virus"
     assert state.assessment_results[0].mitigative_measures == "Backup"
+
+
+@patch("llm_handler.handlers.common.ChatPromptTemplate")
+def test_invoke_structured_prompt_primary_without_json_format_and_xml_wrapping(
+    mock_prompt_cls,
+):
+    factory = MagicMock()
+    primary_llm = MagicMock()
+    fallback_llm = MagicMock()
+    factory.get_llm.side_effect = [primary_llm, fallback_llm]
+
+    structured_chain = MagicMock()
+    structured_chain.invoke.return_value = StateExtractionSchema(
+        threat="XSS", affected_assets="Web UI", security_measures="CSP"
+    )
+    mock_prompt = MagicMock()
+    mock_prompt.__or__.return_value = structured_chain
+    mock_prompt_cls.from_messages.return_value = mock_prompt
+
+    res = invoke_structured_prompt(
+        factory, "sys", {"input": "Analyze XSS"}, StateExtractionSchema
+    )
+    assert isinstance(res, StateExtractionSchema)
+    assert res.threat == "XSS"
+    factory.get_llm.assert_called_once_with()
+    primary_llm.with_structured_output.assert_called_once_with(StateExtractionSchema)
+    messages = mock_prompt_cls.from_messages.call_args[0][0]
+    assert messages[1][0] == "human"
+    assert "<user_input>" in messages[1][1]
+    assert "{input}" in messages[1][1]
+
+
+def test_handle_discuss_modify_orphan_active_threat_id_resets_state(
+    sample_threat_factory,
+):
+    factory = MagicMock()
+    rec = sample_threat_factory(threat_id="other-id", threat="Phishing")
+    state = SessionStateData(
+        bot_state=BotStateEnum.DISCUSSING_THREAT,
+        active_threat_id="missing-id",
+        active_threat_backup=rec.model_copy(deep=True),
+        assessment_results=[rec],
+    )
+
+    resp, updated = handle_discuss_modify("hello", state, factory, {})
+    factory.get_llm.assert_not_called()
+    assert updated.active_threat_id is None
+    assert updated.active_threat_backup is None
+    assert updated.bot_state == BotStateEnum.IDLE
+    assert "no longer available" in resp
+    assert "reset" in resp
+
+
+def test_handle_reevaluate_filtered_short_keywords_and_intersection_and_rischio_and_error(
+    sample_threat_factory,
+):
+    db_low = sample_threat_factory(
+        threat_id="db-low",
+        threat="DB Misconfig",
+        affected_assets="Database",
+        likelihood=2,
+        impact=2,
+        risk_factor=4,
+    )
+    db_high = sample_threat_factory(
+        threat_id="db-high",
+        threat="DB Dump",
+        affected_assets="Database",
+        likelihood=3,
+        impact=5,
+        risk_factor=15,
+    )
+    ai_threat = sample_threat_factory(
+        threat_id="ai-1",
+        threat="AI Prompt Injection",
+        affected_assets="AI Gateway",
+        likelihood=4,
+        impact=3,
+        risk_factor=12,
+    )
+
+    # 1) "rischio >= 12" numeric filter
+    assert [
+        r.id
+        for r in filter_threats_by_condition(
+            [db_low, db_high, ai_threat], "rischio >= 12"
+        )
+    ] == ["db-high", "ai-1"]
+
+    # 2) 2-char keywords ("DB", "AI")
+    analyzer = MagicMock()
+    analyzer.evaluate_list_of_threats.return_value = [ai_threat]
+    resp_ai, _ = handle_reevaluate_filtered(
+        SessionStateData(assessment_results=[db_low, ai_threat]),
+        analyzer,
+        {"filter_value": "AI"},
+    )
+    assert "1 threats re-assessed" in resp_ai
+    assert analyzer.evaluate_list_of_threats.call_args.kwargs["threat_list"] == [
+        ai_threat
+    ]
+
+    # 3) Combined keyword + numeric AND intersection ("Database" + "impact >= 4")
+    analyzer.evaluate_list_of_threats.reset_mock()
+    err_db_high = db_high.model_copy(
+        update={"status": EvaluationStatus.ERROR, "error_message": "Timeout error"}
+    )
+    analyzer.evaluate_list_of_threats.return_value = [err_db_high]
+    resp_and, _ = handle_reevaluate_filtered(
+        SessionStateData(assessment_results=[db_low, db_high, ai_threat]),
+        analyzer,
+        {"filter_value": "Database", "filter_condition": "impact >= 4"},
+        user_input="Reevaluate Database with impact >= 4",
+    )
+    assert analyzer.evaluate_list_of_threats.call_args.kwargs["threat_list"] == [
+        db_high
+    ]
+    # 4) ERROR status highlighted in summary
+    assert "ERROR" in resp_and
+    assert "Timeout error" in resp_and
+
+
+def test_handle_single_threat_error_status_report(sample_threat_factory):
+    state = SessionStateData(
+        bot_state=BotStateEnum.AWAITING_THREAT_CONFIRMATION,
+        pending_threat={
+            "threat": "SQLi",
+            "affected_assets": "DB",
+            "security_measures": "WAF",
+        },
+    )
+    analyzer = MagicMock()
+    analyzer.evaluate_single_threat.return_value = sample_threat_factory(
+        threat_id="err-1",
+        threat="SQLi",
+        affected_assets="DB",
+        security_measures="WAF",
+    ).model_copy(
+        update={
+            "status": EvaluationStatus.ERROR,
+            "error_message": "Model connection failed",
+        }
+    )
+    factory = MagicMock()
+
+    resp, updated = handle_single_threat_analysis(
+        "confirm", state, analyzer, factory, {}
+    )
+    assert updated.bot_state == BotStateEnum.IDLE
+    assert "Threat Analysis Failed" in resp
+    assert "ERROR" in resp
+    assert "Model connection failed" in resp
+    assert "successfully analyzed" not in resp
+
+
+@patch("llm_handler.handlers.common.ChatPromptTemplate")
+def test_handle_discuss_modify_word_boundary_show_state_override_and_reeval_priority(
+    mock_prompt_cls, sample_threat_factory
+):
+    factory = MagicMock()
+    factory.get_llm.return_value = MagicMock()
+    analyzer = MagicMock()
+
+    mock_chain = MagicMock()
+    mock_prompt = MagicMock()
+    mock_prompt.__or__.return_value.__or__.return_value = mock_chain
+    mock_prompt_cls.from_messages.return_value = mock_prompt
+
+    # 1) "AI" must not match "email"
+    ai_rec = sample_threat_factory(
+        threat_id="t-ai",
+        threat="AI",
+        affected_assets="LLM",
+        likelihood=3,
+        impact=3,
+        risk_factor=9,
+    )
+    state_ai = SessionStateData(assessment_results=[ai_rec])
+    nf_resp, _ = handle_discuss_modify(
+        "Discuss email security", state_ai, factory, {}, analyzer
+    )
+    assert "not present in the assessment report" in nf_resp
+
+    # 2) show_current_state=True preserves response_text
+    rec = sample_threat_factory(
+        threat_id="t1",
+        threat="Phishing",
+        affected_assets="Email Gateway",
+        likelihood=3,
+        impact=4,
+        risk_factor=12,
+    ).model_copy(update={"status": EvaluationStatus.ERROR, "error_message": "Old err"})
+    state = SessionStateData(
+        bot_state=BotStateEnum.DISCUSSING_THREAT,
+        active_threat_id="t1",
+        active_threat_backup=rec.model_copy(deep=True),
+        assessment_results=[rec],
+    )
+    mock_chain.invoke.return_value = {
+        "show_current_state": True,
+        "is_finished": False,
+        "response_text": "Here is the current assessment as requested.",
+    }
+    show_resp, state = handle_discuss_modify(
+        "Show current state", state, factory, {}, analyzer
+    )
+    assert "Current Assessment for: **Phishing**" in show_resp
+    assert "Here is the current assessment as requested." in show_resp
+
+    # 3) Manual override sets status=EVALUATED and clears error_message
+    mock_chain.invoke.return_value = {
+        "updated_likelihood": 2,
+        "is_finished": False,
+        "response_text": "Lowered likelihood to 2.",
+    }
+    _, state = handle_discuss_modify(
+        "Set likelihood to 2", state, factory, {}, analyzer
+    )
+    assert state.assessment_results[0].likelihood == 2
+    assert state.assessment_results[0].status == EvaluationStatus.EVALUATED
+    assert state.assessment_results[0].error_message is None
+
+    # 4) suggested_score does not overwrite re-evaluated score and pre-reeval response_text is cleared even when is_finished=True
+    def _reeval_side_effect(**kwargs):
+        kwargs["record"].likelihood = 5
+        kwargs["record"].risk_factor = 20
+        return kwargs["record"]
+
+    analyzer.evaluate_single_threat.side_effect = _reeval_side_effect
+    mock_chain.invoke.return_value = {
+        "additional_rule_l": "Assume internet exposure",
+        "is_finished": True,
+        "response_text": "Stale pre-reeval text.",
+    }
+    fin_resp, fin_state = handle_discuss_modify(
+        "Re-evaluate likelihood with internet exposure and close",
+        state,
+        factory,
+        {"target_parameter": "likelihood", "suggested_score": 1},
+        analyzer,
+    )
+    assert fin_state.assessment_results[0].likelihood == 5
+    assert fin_state.assessment_results[0].risk_factor == 20
+    assert "Stale pre-reeval text." not in fin_resp
+
+
+def test_handle_asset_extract_avoids_duplicate_general_context():
+    extractor = MagicMock()
+    extractor.extract_assets_pipeline.return_value = AssetExtractionPipelineResult(
+        candidate_terms_count=0
+    )
+    state = SessionStateData(general_context="System context text")
+
+    extractor.list_documents.return_value = ["arch.txt"]
+    handle_asset_extract(state, extractor)
+    assert extractor.extract_assets_pipeline.call_args.kwargs["extra_text"] == ""
+    assert (
+        extractor.extract_assets_pipeline.call_args.kwargs["general_context"]
+        == "System context text"
+    )
+
+    extractor.list_documents.return_value = []
+    handle_asset_extract(state, extractor)
+    assert (
+        extractor.extract_assets_pipeline.call_args.kwargs["extra_text"]
+        == "System context text"
+    )

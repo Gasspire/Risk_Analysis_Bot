@@ -1,3 +1,4 @@
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 import prompt
@@ -6,7 +7,7 @@ from core.risk_analyzer import RiskAnalyzer
 from llm_handler.formatting import get_risk_indicator
 from llm_handler.handlers.common import format_recent_history, invoke_structured_prompt
 from llm_handler.handlers.schemas import DiscussModifySchema
-from models import BotStateEnum, SessionStateData, ThreatRecord
+from models import BotStateEnum, EvaluationStatus, SessionStateData, ThreatRecord
 
 _THREAT_STOP_WORDS = {"threat", "attack", "risk", "minaccia", "attacco"}
 
@@ -56,6 +57,12 @@ def _dedupe_records(records: List[ThreatRecord]) -> List[ThreatRecord]:
     return unique
 
 
+def _term_in_text(term: str, text: str) -> bool:
+    if len(term) <= 4:
+        return bool(re.search(rf"\b{re.escape(term)}\b", text))
+    return term in text
+
+
 def _find_matching_threats(
     user_input: str,
     entities: Dict[str, Any],
@@ -81,7 +88,8 @@ def _find_matching_threats(
         substr = [
             r
             for r in assessment_results
-            if clean_term in r.threat.lower() or r.threat.lower() in clean_term
+            if _term_in_text(clean_term, r.threat.lower())
+            or _term_in_text(r.threat.lower(), clean_term)
         ]
         if substr:
             return _dedupe_records(substr)
@@ -93,13 +101,15 @@ def _find_matching_threats(
             word_matches = [
                 r
                 for r in assessment_results
-                if any(w in r.threat.lower() for w in sig_words)
+                if any(_term_in_text(w, r.threat.lower()) for w in sig_words)
             ]
             if word_matches:
                 return _dedupe_records(word_matches)
 
     user_lower = user_input.lower()
-    input_substr = [r for r in assessment_results if r.threat.lower() in user_lower]
+    input_substr = [
+        r for r in assessment_results if _term_in_text(r.threat.lower(), user_lower)
+    ]
     if input_substr:
         return _dedupe_records(input_substr)
 
@@ -107,7 +117,7 @@ def _find_matching_threats(
         r
         for r in assessment_results
         if any(
-            w in user_lower
+            _term_in_text(w, user_lower)
             for w in r.threat.lower().split()
             if len(w) > 3 and w not in _THREAT_STOP_WORDS
         )
@@ -242,6 +252,16 @@ def _resolve_discussion_target(
         )
         if active is not None:
             return active, user_input, False, None
+        state.active_threat_id = None
+        state.active_threat_backup = None
+        state.bot_state = BotStateEnum.IDLE
+        return (
+            None,
+            user_input,
+            False,
+            "The active threat being discussed is no longer available in the assessment report. "
+            "The discussion has been reset.",
+        )
 
     if state.pending_discussion_candidates:
         candidates = [
@@ -361,6 +381,7 @@ def _apply_discussion_changes(
         )
     )
 
+    reevaluated = False
     if risk_analyzer is not None and needs_reeval:
         reclassify = all_measures_changed and not specific_measures_changed
         if assets_changed or all_measures_changed or parsed.general_observation:
@@ -408,8 +429,8 @@ def _apply_discussion_changes(
                 eval_likelihood=eval_l,
                 eval_impact=eval_i,
             )
-            if not parsed.is_finished:
-                response_text = ""
+            reevaluated = True
+            response_text = ""
         elif reclassify:
             prev_str, mit_str = risk_analyzer.classify_security_measures(
                 target_record.threat,
@@ -421,19 +442,23 @@ def _apply_discussion_changes(
 
     updated_l = parsed.updated_likelihood
     updated_i = parsed.updated_impact
-    if updated_l is None and entities.get("target_parameter") == "likelihood":
-        val = entities.get("suggested_score")
-        if isinstance(val, int) and 1 <= val <= 5:
-            updated_l = val
-    if updated_i is None and entities.get("target_parameter") == "impact":
-        val = entities.get("suggested_score")
-        if isinstance(val, int) and 1 <= val <= 5:
-            updated_i = val
+    if not reevaluated:
+        if updated_l is None and entities.get("target_parameter") == "likelihood":
+            val = entities.get("suggested_score")
+            if isinstance(val, int) and 1 <= val <= 5:
+                updated_l = val
+        if updated_i is None and entities.get("target_parameter") == "impact":
+            val = entities.get("suggested_score")
+            if isinstance(val, int) and 1 <= val <= 5:
+                updated_i = val
 
     if updated_l is not None:
         target_record.likelihood = updated_l
     if updated_i is not None:
         target_record.impact = updated_i
+    if updated_l is not None or updated_i is not None:
+        target_record.status = EvaluationStatus.EVALUATED
+        target_record.error_message = None
     target_record.risk_factor = target_record.likelihood * target_record.impact
 
     if parsed.updated_likelihood_reasoning:
@@ -535,10 +560,13 @@ def handle_discuss_modify(
         state_block = _format_threat_state(
             target_record, title_prefix="Current Assessment for"
         )
+        follow_up = (
+            response_text.strip()
+            if response_text and response_text.strip()
+            else "Would you like to make any modifications or ask further questions about this analysis?"
+        )
         return (
-            f"{state_block}\n\n"
-            f"Would you like to make any modifications or ask further questions about this analysis?\n\n"
-            f"{_CONTINUE_FOOTER}",
+            f"{state_block}\n\n{follow_up}\n\n{_CONTINUE_FOOTER}",
             state,
         )
 
