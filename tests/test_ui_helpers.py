@@ -21,14 +21,17 @@ from models import (
 from ui import helpers
 from ui.helpers import (
     check_ollama_health,
+    decode_uploaded_text,
     export_assets_to_csv,
     export_assets_to_json,
     export_threats_to_csv,
     export_threats_to_json,
+    get_workspace_paths,
     merge_extracted_assets,
     parse_and_validate_threats_json,
     refresh_conversational_context,
     sanitize_workspace_id,
+    save_workspace_rag_documents,
     supports_kwarg,
 )
 
@@ -214,6 +217,32 @@ class TestParseAndValidateThreatsJson:
         assert "Elemento #3" in errors[1]
         assert "Elemento #4" in errors[2]
 
+    def test_duplicate_ids_are_reassigned_with_warning(self):
+        payload = [
+            {
+                "id": "dup-1",
+                "threat": "Threat A",
+                "affected_assets": "DB",
+                "security_measures": "Firewall",
+            },
+            {
+                "id": "dup-1",
+                "threat": "Threat B",
+                "affected_assets": "API",
+                "security_measures": "WAF",
+            },
+        ]
+        records, errors = parse_and_validate_threats_json(
+            json.dumps(payload).encode("utf-8")
+        )
+
+        assert len(records) == 2
+        assert records[0].id == "dup-1"
+        assert records[1].id != "dup-1"
+        assert len({r.id for r in records}) == 2
+        assert len(errors) == 1
+        assert "dup-1" in errors[0]
+
 
 class TestMergeExtractedAssets:
     def test_merge_dedup_and_enrich_description(self):
@@ -330,6 +359,51 @@ class TestExportHelpers:
         assert rows[0]["name"] == "EHR Server"
         assert rows[1]["description"] == "Protezione perimetrale."
 
+    def test_csv_formula_injection_sanitized_for_threats_and_assets(self):
+        threats = [
+            ThreatRecord(
+                id="f-1",
+                threat="=CMD|' /C calc'!A0",
+                affected_assets="+1+1",
+                security_measures="-2+3",
+                preventive_measures="@SUM(A1:A2)",
+                mitigative_measures="Controllo normale",
+                likelihood_reasoning="\tleading tab",
+                impact_reasoning="\rleading cr",
+            )
+        ]
+        threat_rows = list(csv.DictReader(io.StringIO(export_threats_to_csv(threats))))
+        assert len(threat_rows) == 1
+        assert threat_rows[0]["threat"] == "'=CMD|' /C calc'!A0"
+        assert threat_rows[0]["affected_assets"] == "'+1+1"
+        assert threat_rows[0]["security_measures"] == "'-2+3"
+        assert threat_rows[0]["preventive_measures"] == "'@SUM(A1:A2)"
+        assert threat_rows[0]["mitigative_measures"] == "Controllo normale"
+        assert threat_rows[0]["likelihood_reasoning"] == "'\tleading tab"
+        assert threat_rows[0]["impact_reasoning"] == "'\rleading cr"
+
+        assets = [
+            ExtractedAssetRecord(name="=HYPERLINK()", description="+cmd"),
+            ExtractedAssetRecord(name="-2+3", description="@SUM(A1:A2)"),
+            ExtractedAssetRecord(name="EHR Server", description="Testo normale"),
+        ]
+        asset_rows = list(csv.DictReader(io.StringIO(export_assets_to_csv(assets))))
+        assert len(asset_rows) == 3
+        assert asset_rows[0]["name"] == "'=HYPERLINK()"
+        assert asset_rows[0]["description"] == "'+cmd"
+        assert asset_rows[1]["name"] == "'-2+3"
+        assert asset_rows[1]["description"] == "'@SUM(A1:A2)"
+        assert asset_rows[2]["name"] == "EHR Server"
+        assert asset_rows[2]["description"] == "Testo normale"
+
+
+class TestDecodeUploadedText:
+    def test_decodes_utf8_bom_utf8_and_cp1252_italian(self):
+        sample = "attività di sicurezza — è OK: àèéìòù"
+        assert decode_uploaded_text(sample.encode("utf-8-sig")) == sample
+        assert decode_uploaded_text(sample.encode("utf-8")) == sample
+        assert decode_uploaded_text(sample.encode("cp1252")) == sample
+
 
 class TestCheckOllamaHealth:
     @patch("ui.helpers.requests.get")
@@ -416,3 +490,39 @@ class TestSupportsKwarg:
         assert supports_kwarg(fn_without_mode, "mode") is False
         assert supports_kwarg(fn_with_var_kwargs, "anything") is True
         assert supports_kwarg(123, "mode") is False
+
+
+class TestWorkspaceDirectoryLayout:
+    def test_get_workspace_paths_and_invalid_id(self, tmp_path):
+        paths = get_workspace_paths("smart_hospital", str(tmp_path))
+        assert paths["root"].endswith("smart_hospital")
+        assert paths["session_file"].endswith("smart_hospital/session.json")
+        assert paths["chats_dir"].endswith("smart_hospital/chats")
+        assert paths["system_documents_dir"].endswith("smart_hospital/system_documents")
+        assert paths["rag_documents_dir"].endswith("smart_hospital/documents_rag")
+        assert paths["chroma_dir"].endswith("smart_hospital/chroma_db")
+
+        with pytest.raises(ValueError):
+            get_workspace_paths("..", str(tmp_path))
+        with pytest.raises(ValueError):
+            get_workspace_paths("///", str(tmp_path))
+
+    def test_save_workspace_rag_documents(self, tmp_path):
+        rag_dir = tmp_path / "ws" / "documents_rag"
+        assert save_workspace_rag_documents(str(rag_dir), []) == 0
+
+        saved = save_workspace_rag_documents(
+            str(rag_dir),
+            [
+                {"content": "Policy A content", "source_name": "../../policy_a.txt"},
+                {"content": "Markdown guide", "source_name": "guide.md"},
+                {"content": "Plain name", "source_name": "notes"},
+                {"content": "   ", "source_name": "empty.txt"},
+            ],
+        )
+        assert saved == 3
+        assert (rag_dir / "policy_a.txt").read_text(
+            encoding="utf-8"
+        ) == "Policy A content"
+        assert (rag_dir / "guide.md").read_text(encoding="utf-8") == "Markdown guide"
+        assert (rag_dir / "notes.txt").read_text(encoding="utf-8") == "Plain name"

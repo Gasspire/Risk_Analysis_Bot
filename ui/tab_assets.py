@@ -60,8 +60,12 @@ def render_assets_tab(
             )
             with st.spinner(spinner_label):
                 try:
+                    has_docs = bool(
+                        hasattr(asset_extractor, "list_documents")
+                        and asset_extractor.list_documents()
+                    )
                     kwargs: Dict[str, Any] = {
-                        "extra_text": state.general_context,
+                        "extra_text": "" if has_docs else state.general_context,
                         "general_context": state.general_context,
                     }
                     if mode_supported:

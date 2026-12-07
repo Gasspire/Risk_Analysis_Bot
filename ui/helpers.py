@@ -5,6 +5,7 @@ import inspect
 import io
 import json
 import logging
+import os
 import re
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
@@ -41,6 +42,24 @@ _THREAT_EXPORT_FIELDS: Tuple[str, ...] = (
 )
 
 _ASSET_EXPORT_FIELDS: Tuple[str, ...] = ("name", "description")
+_CSV_FORMULA_PREFIXES: Tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _sanitize_csv_cell(value: Any) -> Any:
+    """Prefix spreadsheet formula trigger characters with a single quote."""
+    if isinstance(value, str) and value.startswith(_CSV_FORMULA_PREFIXES):
+        return f"'{value}"
+    return value
+
+
+def decode_uploaded_text(raw_bytes: bytes) -> str:
+    """Decode uploaded text bytes trying UTF-8 (with/without BOM), cp1252, and latin-1."""
+    for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+        try:
+            return raw_bytes.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode("latin-1", errors="replace")
 
 
 def sanitize_workspace_id(raw_id: Optional[str]) -> Optional[str]:
@@ -86,6 +105,7 @@ def parse_and_validate_threats_json(
 
     valid_records: List[ThreatRecord] = []
     errors: List[str] = []
+    seen_ids: set[str] = set()
 
     for idx, item in enumerate(raw_items):
         if not isinstance(item, dict):
@@ -95,7 +115,26 @@ def parse_and_validate_threats_json(
             continue
 
         raw_id = item.get("id")
-        record_id = raw_id if raw_id not in (None, "") else str(uuid.uuid4())
+        record_id = (
+            str(raw_id).strip()
+            if raw_id not in (None, "") and str(raw_id).strip()
+            else str(uuid.uuid4())
+        )
+        if record_id in seen_ids:
+            new_id = str(uuid.uuid4())
+            while new_id in seen_ids:
+                new_id = str(uuid.uuid4())
+            logger.warning(
+                "ID minaccia duplicato '%s' all'elemento #%d: riassegnato a '%s'.",
+                record_id,
+                idx + 1,
+                new_id,
+            )
+            errors.append(
+                f"Elemento #{idx + 1}: ID duplicato '{record_id}' sostituito con '{new_id}'."
+            )
+            record_id = new_id
+        seen_ids.add(record_id)
 
         payload: Dict[str, Any] = {
             "id": record_id,
@@ -216,7 +255,10 @@ def export_threats_to_json(records: List[ThreatRecord]) -> str:
 def export_threats_to_csv(records: List[ThreatRecord]) -> str:
     """Export threat records sorted by descending risk_factor as CSV."""
     sorted_records = sorted(records, key=lambda rec: rec.risk_factor, reverse=True)
-    rows = [_serialize_threat_row(rec) for rec in sorted_records]
+    rows = [
+        {k: _sanitize_csv_cell(v) for k, v in _serialize_threat_row(rec).items()}
+        for rec in sorted_records
+    ]
     buffer = io.StringIO()
     writer = csv.DictWriter(buffer, fieldnames=list(_THREAT_EXPORT_FIELDS))
     writer.writeheader()
@@ -232,7 +274,13 @@ def export_assets_to_json(assets: List[ExtractedAssetRecord]) -> str:
 
 def export_assets_to_csv(assets: List[ExtractedAssetRecord]) -> str:
     """Export extracted assets as CSV."""
-    rows = [{"name": asset.name, "description": asset.description} for asset in assets]
+    rows = [
+        {
+            "name": _sanitize_csv_cell(asset.name),
+            "description": _sanitize_csv_cell(asset.description),
+        }
+        for asset in assets
+    ]
     buffer = io.StringIO()
     writer = csv.DictWriter(buffer, fieldnames=list(_ASSET_EXPORT_FIELDS))
     writer.writeheader()
@@ -315,3 +363,64 @@ def supports_kwarg(callable_obj: Any, param_name: str) -> bool:
         param.kind == inspect.Parameter.VAR_KEYWORD
         for param in signature.parameters.values()
     )
+
+
+def get_workspace_paths(
+    workspace_id: str,
+    base_workspaces_dir: str = "./workspaces",
+) -> Dict[str, str]:
+    """Return confined directory and file paths for a single isolated workspace."""
+    safe_ws = sanitize_workspace_id(workspace_id)
+    if not safe_ws:
+        raise ValueError("Invalid workspace_id.")
+
+    base_real = os.path.realpath(base_workspaces_dir)
+    root_real = os.path.realpath(os.path.join(base_real, safe_ws))
+    if (
+        os.path.commonpath([base_real, root_real]) != base_real
+        or root_real == base_real
+    ):
+        raise ValueError("Unsafe workspace path.")
+
+    return {
+        "root": root_real,
+        "session_file": os.path.join(root_real, "session.json"),
+        "chats_dir": os.path.join(root_real, "chats"),
+        "system_documents_dir": os.path.join(root_real, "system_documents"),
+        "rag_documents_dir": os.path.join(root_real, "documents_rag"),
+        "chroma_dir": os.path.join(root_real, "chroma_db"),
+    }
+
+
+def save_workspace_rag_documents(
+    rag_docs_dir: str,
+    text_sources: List[Dict[str, str]],
+) -> int:
+    """Persist uploaded RAG source files safely inside the workspace's documents_rag folder."""
+    if not text_sources:
+        return 0
+
+    os.makedirs(rag_docs_dir, exist_ok=True)
+    base_real = os.path.realpath(rag_docs_dir)
+    saved = 0
+
+    for src in text_sources:
+        content = (src.get("content") or "").strip()
+        raw_name = src.get("source_name") or "document.txt"
+        safe_name = os.path.basename(raw_name.strip())
+        if not safe_name:
+            continue
+        if not safe_name.lower().endswith((".txt", ".md")):
+            safe_name += ".txt"
+        target_real = os.path.realpath(os.path.join(base_real, safe_name))
+        if (
+            os.path.commonpath([base_real, target_real]) != base_real
+            or target_real == base_real
+        ):
+            continue
+        if content:
+            with open(target_real, "w", encoding="utf-8") as handle:
+                handle.write(content)
+            saved += 1
+
+    return saved

@@ -6,7 +6,7 @@ from typing import Any, List
 import streamlit as st
 
 from llm_handler.formatting import get_risk_indicator
-from models import SessionStateData, ThreatRecord
+from models import EvaluationStatus, SessionStateData, ThreatRecord
 from ui.helpers import (
     export_threats_to_csv,
     export_threats_to_json,
@@ -66,6 +66,9 @@ def _run_batch_evaluation(
         state.assessment_results = updated_records
 
     repository.save(state)
+    for rec in state.assessment_results:
+        st.session_state.pop(f"l_{rec.id}", None)
+        st.session_state.pop(f"i_{rec.id}", None)
     progress_bar.progress(1.0)
     status_text.empty()
     st.success("Valutazione completata.")
@@ -166,9 +169,14 @@ def render_report_tab(
                         key=f"i_{record.id}",
                     )
                     if submitted:
-                        record.likelihood = int(new_l)
-                        record.impact = int(new_i)
-                        record.risk_factor = int(new_l) * int(new_i)
+                        new_l_int = int(new_l)
+                        new_i_int = int(new_i)
+                        if new_l_int != record.likelihood or new_i_int != record.impact:
+                            record.likelihood = new_l_int
+                            record.impact = new_i_int
+                            record.risk_factor = new_l_int * new_i_int
+                            record.status = EvaluationStatus.EVALUATED
+                            record.error_message = None
 
         if submitted:
             repository.save(state)

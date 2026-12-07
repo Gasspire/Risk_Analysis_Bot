@@ -5,12 +5,16 @@ from typing import Any, List, Optional
 
 import streamlit as st
 
+import config
 from config import BASE_URL, EMBEDDING_MODEL, MODEL_NAME
 from models import SessionStateData
 from ui.helpers import (
     check_ollama_health,
+    decode_uploaded_text,
+    get_workspace_paths,
     parse_and_validate_threats_json,
     refresh_conversational_context,
+    save_workspace_rag_documents,
 )
 
 logger = logging.getLogger(__name__)
@@ -22,7 +26,7 @@ def _render_ollama_status() -> None:
 
     if "ollama_health" not in st.session_state:
         st.session_state.ollama_health = check_ollama_health(
-            BASE_URL, [MODEL_NAME, EMBEDDING_MODEL]
+            BASE_URL, [MODEL_NAME, EMBEDDING_MODEL], timeout=1.5
         )
 
     is_healthy, status_msg = st.session_state.ollama_health
@@ -33,7 +37,7 @@ def _render_ollama_status() -> None:
 
     if st.button("Verifica Ollama", key="refresh_ollama_health_btn"):
         st.session_state.ollama_health = check_ollama_health(
-            BASE_URL, [MODEL_NAME, EMBEDDING_MODEL]
+            BASE_URL, [MODEL_NAME, EMBEDDING_MODEL], timeout=1.5
         )
         st.rerun()
 
@@ -164,6 +168,13 @@ def _render_threats_importer(state: SessionStateData, repository: Any) -> None:
         )
         if imported_records:
             state.assessment_results = imported_records
+            refresh_conversational_context(state)
+            for key in [
+                k
+                for k in list(st.session_state.keys())
+                if isinstance(k, str) and k.startswith(("l_", "i_"))
+            ]:
+                st.session_state.pop(key, None)
             repository.save(state)
             st.session_state["threats_import_feedback"] = (
                 len(imported_records),
@@ -190,7 +201,7 @@ def _render_system_documents_manager(asset_extractor: Any) -> None:
         if uploaded_sys_docs:
             sys_sources = [
                 {
-                    "content": f.read().decode("utf-8", errors="ignore"),
+                    "content": decode_uploaded_text(f.read()),
                     "source_name": f.name,
                 }
                 for f in uploaded_sys_docs
@@ -272,18 +283,31 @@ def render_sidebar(
                 with st.spinner("Indicizzazione..."):
                     text_sources = [
                         {
-                            "content": f.read().decode("utf-8", errors="ignore"),
+                            "content": decode_uploaded_text(f.read()),
                             "source_name": f.name,
                         }
                         for f in uploaded_rag
                     ]
+                    if workspace_id:
+                        rag_docs_dir = get_workspace_paths(
+                            workspace_id,
+                            getattr(config, "WORKSPACES_DIR", "./workspaces"),
+                        )["rag_documents_dir"]
+                        save_workspace_rag_documents(rag_docs_dir, text_sources)
                     added = rag_engine.add_documents_from_texts(text_sources)
                     if added > 0:
-                        st.success(f"Aggiunti {added} segmenti.")
+                        st.success(f"Aggiunti {added} segmenti al RAG del workspace.")
                     else:
                         st.warning("Nessun documento processato.")
             else:
                 st.warning("Seleziona almeno un documento prima di aggiornare il RAG.")
+
+        if hasattr(rag_engine, "list_sources"):
+            rag_sources = rag_engine.list_sources()
+            if rag_sources:
+                with st.expander(f"Fonti RAG attive ({len(rag_sources)})"):
+                    for src_name in rag_sources:
+                        st.caption(src_name)
 
         _render_system_documents_manager(asset_extractor)
 
