@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import logging
+import re
 import statistics as stat
 from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
@@ -99,15 +100,34 @@ class RiskAnalyzer:
             return scores[0], reasonings[0]
         final_score = self._select_conservative_mode(scores)
         valid_reasons = [r for r, s in zip(reasonings, scores) if s == final_score]
+        if len(valid_reasons) == 1:
+            return final_score, valid_reasons[0]
         final_reasoning = self.synthesize_reasoning(
             threat, dimension_name, final_score, valid_reasons
         )
         return final_score, final_reasoning
 
+    @staticmethod
+    def _measure_matches(measure_name: str, measures_lower: str) -> bool:
+        """Verifica se una misura classificata corrisponde all'input (substring o >=60% token)."""
+        cleaned = measure_name.strip().lower()
+        if not cleaned:
+            return False
+        if cleaned in measures_lower:
+            return True
+        tokens = re.findall(r"[a-zA-Z0-9]{3,}", cleaned)
+        if not tokens:
+            return False
+        matched = sum(1 for tok in tokens if tok in measures_lower)
+        return (matched / len(tokens)) >= 0.6
+
     def classify_security_measures(
         self, threat: str, assets: str, measures: str
     ) -> Tuple[str, str]:
         """Classifica le misure di sicurezza in preventive e mitigative."""
+        if measures.strip().lower() in ("", "none", "n/d", "n/a", "nessuna"):
+            return "None", "None"
+
         query_class = f"Security Measures: {measures} | Threat: {threat}"
         rag_context = self.rag_engine.retrieve_context(query_class)
 
@@ -128,7 +148,8 @@ class RiskAnalyzer:
             valid_measures = [
                 m
                 for m in res_class.measures
-                if m.measure_name and m.measure_name.strip().lower() in measures_lower
+                if m.measure_name
+                and self._measure_matches(m.measure_name, measures_lower)
             ]
             prev_list = [m.measure_name for m in valid_measures if m.is_preventive]
             mit_list = [m.measure_name for m in valid_measures if m.is_mitigative]
@@ -237,7 +258,9 @@ class RiskAnalyzer:
         raise_on_error: bool = False,
     ) -> ThreatRecord:
         """Valuta una singola minaccia aggiornando e restituendo un oggetto ThreatRecord."""
-        orig_l, orig_i = record.likelihood, record.impact
+        orig_l, orig_i, orig_rf = record.likelihood, record.impact, record.risk_factor
+        orig_l_reasoning = record.likelihood_reasoning
+        orig_i_reasoning = record.impact_reasoning
 
         if reclassify_measures:
             prev_str, mit_str = self.classify_security_measures(
@@ -350,16 +373,26 @@ class RiskAnalyzer:
             )
             record.likelihood = orig_l
             record.impact = orig_i
-            record.risk_factor = orig_l * orig_i
+            record.risk_factor = orig_rf
             error_reasoning = f"[ERRORE VALUTAZIONE LLM] {err}"
+
+            def _should_replace_reasoning(existing: Optional[str]) -> bool:
+                return not existing or existing.strip() in ("", "Da valutare.")
+
             if failed_dimension == "likelihood":
-                record.likelihood_reasoning = error_reasoning
-            elif failed_dimension == "impact":
-                record.impact_reasoning = error_reasoning
-            else:
-                if eval_likelihood:
+                if _should_replace_reasoning(orig_l_reasoning):
                     record.likelihood_reasoning = error_reasoning
-                if eval_impact:
+                else:
+                    record.likelihood_reasoning = orig_l_reasoning
+            elif failed_dimension == "impact":
+                if _should_replace_reasoning(orig_i_reasoning):
+                    record.impact_reasoning = error_reasoning
+                else:
+                    record.impact_reasoning = orig_i_reasoning
+            else:
+                if eval_likelihood and _should_replace_reasoning(orig_l_reasoning):
+                    record.likelihood_reasoning = error_reasoning
+                if eval_impact and _should_replace_reasoning(orig_i_reasoning):
                     record.impact_reasoning = error_reasoning
 
             if hasattr(record, "status"):

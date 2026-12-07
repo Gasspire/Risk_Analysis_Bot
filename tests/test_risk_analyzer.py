@@ -482,3 +482,120 @@ def test_evaluate_single_and_list_of_threats_single_and_multi_iterations(
     assert out_multi[0].likelihood_reasoning == "Synthesized."
     assert out_multi[0].impact_reasoning == "Synthesized."
     assert out_multi[0].status == EvaluationStatus.EVALUATED
+
+
+def test_classify_security_measures_fast_path_and_flexible_matching(mock_rag_engine):
+    analyzer, cls_chain, _, _, _ = _make_analyzer(mock_rag_engine)
+
+    for empty_val in ("", "None", "N/D", "n/a", "Nessuna"):
+        prev, mit = analyzer.classify_security_measures("Brute Force", "API", empty_val)
+        assert (prev, mit) == ("None", "None")
+
+    cls_chain.invoke.assert_not_called()
+    mock_rag_engine.retrieve_context.assert_not_called()
+
+    cls_chain.invoke.return_value = TypeOfMeasures(
+        measures=[
+            MeasureAnalysis(
+                measure_name="Next-Generation Firewall",
+                is_preventive=True,
+                preventive_rationale="Filters traffic",
+                is_mitigative=False,
+                mitigative_rationale="",
+            ),
+            MeasureAnalysis(
+                measure_name="Unrelated Hallucinated Control",
+                is_preventive=True,
+                preventive_rationale="Hallucinated",
+                is_mitigative=True,
+                mitigative_rationale="Hallucinated",
+            ),
+        ]
+    )
+    prev, mit = analyzer.classify_security_measures(
+        "DDoS", "Perimeter", "Next-Gen Firewall"
+    )
+    assert prev == "Next-Generation Firewall"
+    assert mit == "None"
+
+
+def test_consolidate_dimension_skips_synthesis_for_single_valid_reason(
+    mock_rag_engine, sample_threat_factory
+):
+    analyzer, cls_chain, l_chain, i_chain, s_chain = _make_analyzer(mock_rag_engine)
+    cls_chain.invoke.return_value = TypeOfMeasures(measures=[])
+
+    l_chain.invoke.side_effect = [
+        LikelihoodOutput(
+            historical_frequency_analysis="Low",
+            preventive_controls_evaluation="Good",
+            ease_of_execution="Hard",
+            likelihood_reasoning="Reason 2",
+            likelihood_score=2,
+        ),
+        LikelihoodOutput(
+            historical_frequency_analysis="Medium",
+            preventive_controls_evaluation="Partial",
+            ease_of_execution="Medium",
+            likelihood_reasoning="Reason 3",
+            likelihood_score=3,
+        ),
+        LikelihoodOutput(
+            historical_frequency_analysis="High",
+            preventive_controls_evaluation="Weak",
+            ease_of_execution="Easy",
+            likelihood_reasoning="Unique conservative reason 4",
+            likelihood_score=4,
+        ),
+    ]
+    i_chain.invoke.return_value = ImpactOutput(
+        worst_case_scenario="Outage",
+        mitigative_controls_evaluation="Partial",
+        human_safety_and_business_impact="Moderate",
+        impact_reasoning="Impact reason",
+        impact_score=3,
+    )
+
+    rec = sample_threat_factory(
+        threat_id="t_skip_synth",
+        threat="Threat Skip Synth",
+        affected_assets="DB",
+        security_measures="Firewall",
+    )
+    out = analyzer.evaluate_single_threat(
+        rec, "Synthetic Platform", "", "", num_iterations=3
+    )
+    assert out.likelihood == 4
+    assert out.likelihood_reasoning == "Unique conservative reason 4"
+    s_chain.invoke.assert_called_once()
+
+
+def test_evaluate_single_threat_rollback_preserves_valid_reasoning(
+    mock_rag_engine, sample_threat_factory
+):
+    analyzer, cls_chain, l_chain, _, _ = _make_analyzer(mock_rag_engine)
+    cls_chain.invoke.return_value = TypeOfMeasures(measures=[])
+    l_chain.invoke.side_effect = RuntimeError("Transient LLM outage")
+
+    rec = sample_threat_factory(
+        threat_id="t_preserve_reason",
+        threat="Threat Preserve",
+        affected_assets="Core DB",
+        security_measures="Firewall",
+        likelihood=4,
+        impact=5,
+        risk_factor=20,
+    )
+    rec.likelihood_reasoning = "Previous valid likelihood analysis."
+    rec.impact_reasoning = "Previous valid impact analysis."
+    out = analyzer.evaluate_single_threat(
+        rec, "Synthetic Platform", "", "", raise_on_error=False
+    )
+    assert out.likelihood == 4
+    assert out.impact == 5
+    assert out.risk_factor == 20
+    assert out.likelihood_reasoning == "Previous valid likelihood analysis."
+    assert out.impact_reasoning == "Previous valid impact analysis."
+    assert out.status == EvaluationStatus.ERROR
+    assert out.error_message is not None
+    assert "Transient LLM outage" in out.error_message

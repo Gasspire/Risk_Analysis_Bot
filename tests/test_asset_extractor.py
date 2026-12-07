@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+import time
 from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
@@ -414,3 +416,106 @@ def test_asset_deduplicator_fallback_without_spacy_and_semantic_records():
         deduped_records[1].description
         == "Apparato di sicurezza che filtra tutto il traffico nord-sud verso la DMZ."
     )
+
+
+def test_workspace_isolation_and_cp1252_decoding(tmp_path):
+    base_docs = tmp_path / "docs"
+    store_a = SystemDocumentStore(str(base_docs), workspace_id="ws-alpha")
+    store_b = SystemDocumentStore(str(base_docs), workspace_id="ws-beta")
+
+    assert (
+        store_a.save_uploaded_documents(
+            [{"content": "Alpha server only.", "source_name": "alpha.txt"}]
+        )
+        == 1
+    )
+    assert (
+        store_b.save_uploaded_documents(
+            [{"content": "Beta server only.", "source_name": "beta.txt"}]
+        )
+        == 1
+    )
+
+    assert store_a.list_documents() == ["alpha.txt"]
+    assert store_b.list_documents() == ["beta.txt"]
+    assert store_a.delete_document("beta.txt") is False
+    assert store_b.list_documents() == ["beta.txt"]
+
+    cp1252_path = base_docs / "ws-alpha" / "italian_cp1252.txt"
+    cp1252_path.write_bytes("Gestione attività critiche.".encode("cp1252"))
+    loaded_a = store_a.load_documents_text()
+    assert "attività" in loaded_a
+    assert "Beta server only." not in loaded_a
+
+    with patch("core.asset_extractor.OllamaEmbeddings"):
+        ext_a = AssetExtractor(
+            chain_factory=MagicMock(),
+            docs_dir=str(base_docs),
+            workspace_id="ws-alpha",
+        )
+        assert "alpha.txt" in ext_a.list_documents()
+        assert "beta.txt" not in ext_a.list_documents()
+
+
+def test_extract_relevant_snippets_skips_oversized_first_paragraph():
+    long_para = "firewall " + ("x" * 200)
+    short_para = "firewall protects the core database."
+    full_text = f"{long_para}\n\n{short_para}"
+
+    snippets = AssetExtractor._extract_relevant_snippets(
+        full_text=full_text, batch_assets=["firewall"], max_chars=80
+    )
+    assert snippets == short_para
+
+
+def test_get_nlp_thread_safety(tmp_path):
+    extractor, _, _ = _make_extractor(tmp_path)
+    fake_nlp = MagicMock()
+    load_calls = 0
+
+    def _slow_spacy_load(_model_name):
+        nonlocal load_calls
+        time.sleep(0.02)
+        load_calls += 1
+        return fake_nlp
+
+    with patch("core.asset_extractor.spacy.load", side_effect=_slow_spacy_load):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: extractor._get_nlp(), range(8)))
+
+    assert load_calls == 1
+    assert all(res is fake_nlp for res in results)
+
+
+def test_contextual_strategy_uses_factory_chain_and_retries(tmp_path):
+    from core.llm_chains import LLMChainFactory
+
+    with patch("core.asset_extractor.OllamaEmbeddings") as mock_emb_cls:
+        mock_emb = MagicMock()
+        mock_emb.embed_documents.return_value = [[1.0, 0.0]]
+        mock_emb_cls.return_value = mock_emb
+
+        mock_factory = MagicMock(spec=LLMChainFactory)
+        mock_chain = MagicMock()
+        mock_chain.invoke.side_effect = [
+            RuntimeError("Transient error"),
+            AssetDescriptionsOutput(
+                assets=[
+                    ExtractedAssetRecord(
+                        name="Core Router",
+                        description="Instrada il traffico di dorsale.",
+                    )
+                ]
+            ),
+        ]
+        mock_factory.get_contextual_asset_extraction_chain.return_value = mock_chain
+
+        extractor = AssetExtractor(
+            chain_factory=mock_factory, docs_dir=str(tmp_path / "docs")
+        )
+        res = extractor.extract_assets_pipeline(
+            extra_text="Il Core Router gestisce il traffico.", mode="contextual"
+        )
+        mock_factory.get_contextual_asset_extraction_chain.assert_called_once()
+        assert mock_chain.invoke.call_count == 2
+        assert res.final_assets == ["Core Router"]

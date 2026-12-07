@@ -1,4 +1,5 @@
 import logging
+import threading
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -45,13 +46,16 @@ class AssetExtractor:
         base_url: str = BASE_URL,
         default_mode: str = "clustering",
         request_timeout: float = LLM_REQUEST_TIMEOUT,
+        workspace_id: Optional[str] = None,
     ):
         self.chain_factory = chain_factory or LLMChainFactory(
             base_url=base_url, request_timeout=request_timeout
         )
         self.docs_dir = docs_dir
+        self.workspace_id = workspace_id
         self.spacy_model = spacy_model
         self._nlp: Optional[Language] = None
+        self._nlp_lock = threading.RLock()
         self.request_timeout = request_timeout
         self.embedder = OllamaEmbeddings(
             model=embedding_model,
@@ -60,7 +64,9 @@ class AssetExtractor:
         )
         self.default_mode = default_mode
 
-        self.document_store = SystemDocumentStore(docs_dir=self.docs_dir)
+        self.document_store = SystemDocumentStore(
+            docs_dir=self.docs_dir, workspace_id=workspace_id
+        )
         self.deduplicator = AssetDeduplicator(
             compute_embeddings_fn=self.compute_embeddings,
             nlp_loader=self._get_nlp,
@@ -78,15 +84,16 @@ class AssetExtractor:
 
     def _get_nlp(self) -> Language:
         """Carica pigramente (lazy load) il modello spaCy configurato."""
-        if self._nlp is None:
-            try:
-                self._nlp = spacy.load(self.spacy_model)
-            except OSError as exc:
-                raise RuntimeError(
-                    f"Modello spaCy '{self.spacy_model}' non trovato. "
-                    f"Esegui: python -m spacy download {self.spacy_model}"
-                ) from exc
-        return self._nlp
+        with self._nlp_lock:
+            if self._nlp is None:
+                try:
+                    self._nlp = spacy.load(self.spacy_model)
+                except OSError as exc:
+                    raise RuntimeError(
+                        f"Modello spaCy '{self.spacy_model}' non trovato. "
+                        f"Esegui: python -m spacy download {self.spacy_model}"
+                    ) from exc
+            return self._nlp
 
     def save_uploaded_documents(self, text_sources: List[Dict[str, str]]) -> int:
         """Salva i documenti caricati nella directory dei documenti di sistema."""

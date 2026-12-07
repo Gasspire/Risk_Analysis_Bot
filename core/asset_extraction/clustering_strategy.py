@@ -203,7 +203,7 @@ class ClusteringAssetStrategy:
                 embeddings, n_clusters=n_clusters, random_state=random_state + run_idx
             )
             centroids = normalize(centroids, norm="l2", axis=1)
-            labels = np.zeros(n_samples, dtype=np.int32)
+            labels = np.full(n_samples, -1, dtype=np.int32)
 
             for _ in range(max_iter):
                 sim_matrix = embeddings @ centroids.T
@@ -212,6 +212,10 @@ class ClusteringAssetStrategy:
                     break
                 labels = new_labels
 
+                max_sims = np.max(sim_matrix, axis=1)
+                sorted_farthest = np.argsort(max_sims)
+                reassigned_indices: set[int] = set()
+
                 for cid in range(n_clusters):
                     mask = labels == cid
                     if np.any(mask):
@@ -219,7 +223,13 @@ class ClusteringAssetStrategy:
                             embeddings[mask].mean(axis=0, keepdims=True), norm="l2"
                         )[0]
                     else:
-                        farthest_idx = int(np.argmin(np.max(sim_matrix, axis=1)))
+                        farthest_idx = int(sorted_farthest[0])
+                        for cand_idx in sorted_farthest:
+                            idx_int = int(cand_idx)
+                            if idx_int not in reassigned_indices:
+                                farthest_idx = idx_int
+                                break
+                        reassigned_indices.add(farthest_idx)
                         centroids[cid] = embeddings[farthest_idx]
 
             cosine_inertia = float(
@@ -229,7 +239,8 @@ class ClusteringAssetStrategy:
                 best_inertia = cosine_inertia
                 best_labels = labels.copy()
 
-        assert best_labels is not None
+        if best_labels is None:
+            raise RuntimeError("Spherical K-Means failed to produce labels.")
         return best_labels
 
     def cluster_kmeans_optimal(
@@ -467,9 +478,12 @@ class ClusteringAssetStrategy:
         total_len = 0
         for _, paragraph in scored:
             if total_len + len(paragraph) > max_chars:
-                break
+                continue
             selected.append(paragraph)
             total_len += len(paragraph)
+
+        if not selected and scored:
+            return scored[0][1][:max_chars]
 
         return "\n".join(selected) if selected else full_text[:max_chars]
 
@@ -518,13 +532,19 @@ class ClusteringAssetStrategy:
 
         records: List[ExtractedAssetRecord] = []
         for asset_name in assets:
-            desc = described_map.get(asset_name.lower())
+            asset_lower = asset_name.lower()
+            desc = described_map.get(asset_lower)
             if not desc:
                 desc = next(
                     (
                         v
                         for k, v in described_map.items()
-                        if asset_name.lower() in k or k in asset_name.lower()
+                        if len(k) >= 4
+                        and len(asset_lower) >= 4
+                        and (asset_lower in k or k in asset_lower)
+                        and min(len(k), len(asset_lower))
+                        / max(len(k), len(asset_lower))
+                        >= 0.5
                     ),
                     "Asset identified within the system architecture documentation.",
                 )

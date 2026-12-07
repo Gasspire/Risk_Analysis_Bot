@@ -3,6 +3,7 @@ from typing import Any, List, Optional, cast
 
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from tenacity import Retrying, stop_after_attempt, wait_none
 
 import prompt
 from core.asset_extraction import AssetExtractionPipelineResult
@@ -44,14 +45,33 @@ class ContextualAssetStrategy:
         deduplicator: AssetDeduplicator,
         chunk_size: int = 2500,
         chunk_overlap: int = 300,
+        max_retries: int = 2,
     ):
         self.chain_factory = chain_factory
         self.deduplicator = deduplicator
+        self.max_retries = max(1, max_retries)
         self.splitter = RecursiveCharacterTextSplitter(
             chunk_size=chunk_size, chunk_overlap=chunk_overlap
         )
 
     def _build_chain(self) -> Any:
+        has_factory_method = callable(
+            getattr(
+                type(self.chain_factory),
+                "get_contextual_asset_extraction_chain",
+                None,
+            )
+        ) or (
+            hasattr(self.chain_factory, "_spec_class")
+            and self.chain_factory._spec_class is not None
+            and hasattr(
+                self.chain_factory._spec_class,
+                "get_contextual_asset_extraction_chain",
+            )
+        )
+        if has_factory_method:
+            return self.chain_factory.get_contextual_asset_extraction_chain()
+
         system_prompt = (
             getattr(prompt, "CONTEXTUAL_ASSET_EXTRACTION_SYSTEM_PROMPT", None)
             or _FALLBACK_SYSTEM_PROMPT
@@ -67,7 +87,11 @@ class ContextualAssetStrategy:
             examples = getattr(prompt, "CONTEXTUAL_ASSET_EXAMPLES", "")
             tmpl = tmpl.partial(contextual_asset_examples=examples)
 
-        llm = self.chain_factory.get_llm(num_predict=2048, temperature=0.0, seed=42)
+        raw_num_ctx = getattr(self.chain_factory, "num_ctx", 8192)
+        num_ctx = max(raw_num_ctx, 8192) if isinstance(raw_num_ctx, int) else 8192
+        llm = self.chain_factory.get_llm(
+            num_predict=2048, temperature=0.0, seed=42, num_ctx=num_ctx
+        )
         return tmpl | llm.with_structured_output(AssetDescriptionsOutput)
 
     def extract(
@@ -87,18 +111,27 @@ class ContextualAssetStrategy:
 
         chain = self._build_chain()
         raw_extracted_records: List[ExtractedAssetRecord] = []
+        retrying = Retrying(
+            stop=stop_after_attempt(self.max_retries),
+            wait=wait_none(),
+            reraise=True,
+        )
 
         for idx, chunk in enumerate(chunks):
+            response: Optional[AssetDescriptionsOutput] = None
             try:
-                response = cast(
-                    Optional[AssetDescriptionsOutput],
-                    chain.invoke(
-                        {
-                            "general_context": general_context or "None provided.",
-                            "document_context": chunk,
-                        }
-                    ),
-                )
+                for attempt in retrying:
+                    with attempt:
+                        response = cast(
+                            Optional[AssetDescriptionsOutput],
+                            chain.invoke(
+                                {
+                                    "general_context": general_context
+                                    or "None provided.",
+                                    "document_context": chunk,
+                                }
+                            ),
+                        )
             except Exception as exc:
                 logger.warning(
                     "Errore LLM nell'estrazione contestuale sul chunk %d/%d: %s",
