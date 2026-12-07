@@ -9,7 +9,14 @@ from langchain_core.documents import Document
 from langchain_ollama import OllamaEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-from config import BASE_URL, CHROMA_PERSIST_DIR, CORE_KB_DIR, EMBEDDING_MODEL
+from config import (
+    BASE_URL,
+    CHROMA_PERSIST_DIR,
+    CORE_KB_DIR,
+    EMBEDDING_MODEL,
+    LLM_REQUEST_TIMEOUT,
+    RAG_SCORE_THRESHOLD,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -26,12 +33,18 @@ class RAGEngine:
         core_kb_dir: str = CORE_KB_DIR,
         embedding_model: str = EMBEDDING_MODEL,
         base_url: str = BASE_URL,
-        score_threshold: Optional[float] = None,
+        score_threshold: Optional[float] = RAG_SCORE_THRESHOLD,
+        request_timeout: float = LLM_REQUEST_TIMEOUT,
     ) -> None:
         self.persist_dir = persist_dir
         self.core_kb_dir = core_kb_dir
         self.score_threshold = score_threshold
-        self.embeddings = OllamaEmbeddings(model=embedding_model, base_url=base_url)
+        self.request_timeout = request_timeout
+        self.embeddings = OllamaEmbeddings(
+            model=embedding_model,
+            base_url=base_url,
+            client_kwargs={"timeout": request_timeout},
+        )
         self._vectorstore: Optional[Chroma] = None
 
     @staticmethod

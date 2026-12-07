@@ -15,6 +15,7 @@ def test_get_llm_options(mock_chat_ollama):
         base_url="http://localhost:11434",
         num_ctx=8192,
         num_predict=800,
+        client_kwargs={"timeout": 120.0},
     )
 
     factory.get_llm(num_predict=1024, json_format=True, temperature=0.0, seed=42)
@@ -24,6 +25,7 @@ def test_get_llm_options(mock_chat_ollama):
         base_url="http://localhost:11434",
         num_ctx=8192,
         num_predict=1024,
+        client_kwargs={"timeout": 120.0},
         format="json",
         seed=42,
     )
@@ -36,8 +38,10 @@ def test_num_ctx_custom_factory_and_override(mock_chat_ollama):
         temperature=0.1,
         base_url="http://localhost:11434",
         num_ctx=16384,
+        request_timeout=45.0,
     )
     assert factory.num_ctx == 16384
+    assert factory.request_timeout == 45.0
 
     factory.get_llm()
     mock_chat_ollama.assert_called_with(
@@ -46,6 +50,7 @@ def test_num_ctx_custom_factory_and_override(mock_chat_ollama):
         base_url="http://localhost:11434",
         num_ctx=16384,
         num_predict=800,
+        client_kwargs={"timeout": 45.0},
     )
 
     factory.get_llm(num_ctx=12288)
@@ -55,6 +60,7 @@ def test_num_ctx_custom_factory_and_override(mock_chat_ollama):
         base_url="http://localhost:11434",
         num_ctx=12288,
         num_predict=800,
+        client_kwargs={"timeout": 45.0},
     )
 
 

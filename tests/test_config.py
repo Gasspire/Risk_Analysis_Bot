@@ -31,7 +31,6 @@ _ALL_CONFIG_ENV_KEYS: tuple[str, ...] = (
     "CHATS_DIR",
     "DEFAULT_CONTEXT",
     "RAG_SCORE_THRESHOLD",
-    "ASSET_EXTRACTION_MODE",
     "LOG_LEVEL",
 )
 
@@ -64,7 +63,6 @@ def test_settings_safe_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cfg.chats_dir == "./chats"
     assert cfg.default_context == ""
     assert cfg.rag_score_threshold == 0.35
-    assert cfg.asset_extraction_mode == "clustering"
     assert cfg.log_level == "INFO"
 
 
@@ -80,7 +78,6 @@ def test_settings_env_overrides_modern_names(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setenv("LLM_PARALLEL_ENABLED", "true")
     monkeypatch.setenv("LLM_MAX_WORKERS", "4")
     monkeypatch.setenv("RAG_SCORE_THRESHOLD", "0.55")
-    monkeypatch.setenv("ASSET_EXTRACTION_MODE", "contextual")
     monkeypatch.setenv("LOG_LEVEL", "DEBUG")
 
     cfg = Settings(_env_file=None)
@@ -94,7 +91,6 @@ def test_settings_env_overrides_modern_names(monkeypatch: pytest.MonkeyPatch) ->
     assert cfg.llm_parallel_enabled is True
     assert cfg.llm_max_workers == 4
     assert cfg.rag_score_threshold == 0.55
-    assert cfg.asset_extraction_mode == "contextual"
     assert cfg.log_level == "DEBUG"
 
 
@@ -129,7 +125,6 @@ def test_settings_env_overrides_legacy_aliases(monkeypatch: pytest.MonkeyPatch) 
         {"llm_max_workers": 32},
         {"rag_score_threshold": 1.5},
         {"rag_score_threshold": -0.2},
-        {"asset_extraction_mode": "invalid"},
     ],
 )
 def test_settings_validation_errors(
@@ -225,7 +220,6 @@ def test_configure_logging_and_module_exports(monkeypatch: pytest.MonkeyPatch) -
         "LLM_MAX_WORKERS",
         "SESSIONS_DIR",
         "RAG_SCORE_THRESHOLD",
-        "ASSET_EXTRACTION_MODE",
         "LOG_LEVEL",
     )
     for attr in expected_exports:

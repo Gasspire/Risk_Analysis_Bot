@@ -30,16 +30,25 @@ def render_assets_tab(
     st.subheader("Lista Globale degli Asset Estratti")
 
     mode_supported = supports_kwarg(asset_extractor.extract_assets_pipeline, "mode")
-    selected_mode = "contextual"
+    mode_options = ["contextual", "clustering"]
+    current_mode = (
+        state.asset_extraction_mode
+        if state.asset_extraction_mode in mode_options
+        else "contextual"
+    )
+    selected_mode = current_mode
     if mode_supported:
         selected_mode = st.radio(
             "Modalità di Estrazione Asset:",
-            options=["contextual", "clustering"],
-            index=0,
+            options=mode_options,
+            index=mode_options.index(current_mode),
             format_func=lambda m: _EXTRACTION_MODE_LABELS.get(m, m),
             horizontal=True,
             key="asset_extraction_mode_selector",
         )
+        if selected_mode != state.asset_extraction_mode:
+            state.asset_extraction_mode = selected_mode  # type: ignore[assignment]
+            repository.save(state)
 
     col_act1, col_act2, col_act3, col_act4 = st.columns([4, 2, 2, 2])
     with col_act1:

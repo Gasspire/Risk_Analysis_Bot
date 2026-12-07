@@ -2,7 +2,7 @@
 
 import logging
 import os
-from typing import Literal, Optional
+from typing import Optional
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -133,10 +133,6 @@ class Settings(BaseSettings):
         le=1.0,
         validation_alias=AliasChoices("RAG_SCORE_THRESHOLD"),
     )
-    asset_extraction_mode: Literal["clustering", "contextual"] = Field(
-        default="clustering",
-        validation_alias=AliasChoices("ASSET_EXTRACTION_MODE"),
-    )
     log_level: str = Field(
         default="INFO",
         validation_alias=AliasChoices("LOG_LEVEL"),
@@ -205,7 +201,4 @@ LLM_PARALLEL_ENABLED: bool = settings.llm_parallel_enabled
 LLM_MAX_WORKERS: int = settings.llm_max_workers
 SESSIONS_DIR: str = settings.sessions_dir
 RAG_SCORE_THRESHOLD: float = settings.rag_score_threshold
-ASSET_EXTRACTION_MODE: Literal["clustering", "contextual"] = (
-    settings.asset_extraction_mode
-)
 LOG_LEVEL: str = settings.log_level

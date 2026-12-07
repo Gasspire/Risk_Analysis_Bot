@@ -1,5 +1,5 @@
 from enum import Enum
-from typing import Annotated, Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -89,6 +89,7 @@ class SessionStateData(BaseModel):
     custom_rules_likelihood: str = ""
     custom_rules_impact: str = ""
     num_iterations: int = Field(default=1, ge=1, le=10)
+    asset_extraction_mode: Literal["contextual", "clustering"] = "contextual"
 
 
 class MeasureAnalysis(BaseModel):

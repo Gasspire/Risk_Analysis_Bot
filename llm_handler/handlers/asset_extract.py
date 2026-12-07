@@ -12,10 +12,12 @@ def handle_asset_extract(
     asset_extractor: AssetExtractor,
 ) -> Tuple[str, SessionStateData]:
     """Estrae gli asset proteggibili dalla documentazione e li unisce allo stato senza duplicati."""
+    selected_mode = getattr(state, "asset_extraction_mode", "contextual")
     try:
         res = asset_extractor.extract_assets_pipeline(
             extra_text=state.general_context,
             general_context=state.general_context,
+            mode=selected_mode,
         )
     except Exception as exc:
         logger.error("Asset extraction failed: %s", exc)
@@ -50,13 +52,26 @@ def handle_asset_extract(
     assets_bullets = "\n".join(
         f"- **{item.name}**: {item.description}" for item in res.described_assets
     )
+    extraction_mode = getattr(res, "extraction_mode", selected_mode)
+    if extraction_mode == "contextual":
+        summary_block = (
+            f"**Pipeline Summary (Contextual LLM):**\n"
+            f"- **Document Chunks Processed:** {res.clusters_after_merge}\n"
+            f"- **Raw Asset Candidates Extracted:** {res.candidate_terms_count}\n"
+            f"- **Unique Protectable Assets Identified:** {len(res.described_assets)}\n\n"
+        )
+    else:
+        summary_block = (
+            f"**Pipeline Summary (NLP + Clustering):**\n"
+            f"- **Candidate Nouns (spaCy):** {res.candidate_terms_count}\n"
+            f"- **Optimal K-Means Clusters:** {res.optimal_k} *(Silhouette Score: {res.best_silhouette_score:.3f})*\n"
+            f"- **Clusters after Cohesion & Merge:** {res.clusters_after_merge} *(Selected by LLM: {len(res.selected_clusters)})*\n"
+            f"- **Unique Protectable Assets Identified:** {len(res.described_assets)}\n\n"
+        )
+
     report = (
         f"### Asset Extraction Completed\n\n"
-        f"**Pipeline Summary:**\n"
-        f"- 📝 **Candidate Nouns (spaCy):** {res.candidate_terms_count}\n"
-        f"- 🎯 **Optimal K-Means Clusters:** {res.optimal_k} *(Silhouette Score: {res.best_silhouette_score:.3f})*\n"
-        f"- 🔗 **Clusters after Cohesion & Merge:** {res.clusters_after_merge} *(Selected by LLM: {len(res.selected_clusters)})*\n"
-        f"- 🛡️ **Unique Protectable Assets Identified:** {len(res.described_assets)}\n\n"
+        f"{summary_block}"
         f"---\n\n"
         f"**Extracted Assets:**\n"
         f"{assets_bullets}"

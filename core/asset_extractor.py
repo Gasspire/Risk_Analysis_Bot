@@ -7,7 +7,7 @@ from langchain_ollama import OllamaEmbeddings
 from sklearn.preprocessing import normalize
 from spacy.language import Language
 
-from config import ASSET_DOCS_DIR, BASE_URL, EMBEDDING_MODEL
+from config import ASSET_DOCS_DIR, BASE_URL, EMBEDDING_MODEL, LLM_REQUEST_TIMEOUT
 from core.asset_extraction import (
     AssetDeduplicator,
     AssetExtractionPipelineResult,
@@ -44,12 +44,20 @@ class AssetExtractor:
         embedding_model: str = EMBEDDING_MODEL,
         base_url: str = BASE_URL,
         default_mode: str = "clustering",
+        request_timeout: float = LLM_REQUEST_TIMEOUT,
     ):
-        self.chain_factory = chain_factory or LLMChainFactory(base_url=base_url)
+        self.chain_factory = chain_factory or LLMChainFactory(
+            base_url=base_url, request_timeout=request_timeout
+        )
         self.docs_dir = docs_dir
         self.spacy_model = spacy_model
         self._nlp: Optional[Language] = None
-        self.embedder = OllamaEmbeddings(model=embedding_model, base_url=base_url)
+        self.request_timeout = request_timeout
+        self.embedder = OllamaEmbeddings(
+            model=embedding_model,
+            base_url=base_url,
+            client_kwargs={"timeout": request_timeout},
+        )
         self.default_mode = default_mode
 
         self.document_store = SystemDocumentStore(docs_dir=self.docs_dir)

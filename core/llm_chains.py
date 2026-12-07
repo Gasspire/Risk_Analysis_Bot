@@ -9,7 +9,6 @@ import models
 import prompt
 
 
-
 class LLMChainFactory:
     """
     Fabbrica per l'inizializzazione modulare delle catene LangChain e dei client LLM.
@@ -22,12 +21,18 @@ class LLMChainFactory:
         temperature: float = TEMPERATURE,
         base_url: str = BASE_URL,
         num_ctx: Optional[int] = None,
+        request_timeout: Optional[float] = None,
     ) -> None:
         self.model_name = model_name
         self.temperature = temperature
         self.base_url = base_url
         self.num_ctx: int = (
             num_ctx if num_ctx is not None else getattr(config, "LLM_NUM_CTX", 8192)
+        )
+        self.request_timeout: float = (
+            request_timeout
+            if request_timeout is not None
+            else getattr(config, "LLM_REQUEST_TIMEOUT", 120.0)
         )
 
     def get_llm(
@@ -45,6 +50,7 @@ class LLMChainFactory:
             "base_url": self.base_url,
             "num_ctx": self.num_ctx if num_ctx is None else num_ctx,
             "num_predict": num_predict,
+            "client_kwargs": {"timeout": self.request_timeout},
         }
         if json_format:
             kwargs["format"] = "json"
