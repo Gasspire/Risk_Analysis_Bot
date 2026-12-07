@@ -209,9 +209,7 @@ class RAGEngine:
                     raw_src = str(meta.get("source", ""))
                     meta["source"] = os.path.basename(raw_src) if raw_src else "unknown"
                     raw_src = str(meta.get("source", ""))
-                    meta["source"] = (
-                        os.path.basename(raw_src) if raw_src else "unknown"
-                    )
+                    meta["source"] = os.path.basename(raw_src) if raw_src else "unknown"
                     meta["scope"] = "core"
                     meta["workspace_id"] = "__core__"
                     doc.metadata = meta
