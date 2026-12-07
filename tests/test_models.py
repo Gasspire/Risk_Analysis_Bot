@@ -303,3 +303,59 @@ def test_session_state_legacy_json_backward_compatibility():
     assert threat.status == EvaluationStatus.PENDING
     assert threat.error_message is None
     assert restored.extracted_assets[0].description == "Descrizione non disponibile."
+
+
+def test_threat_record_update_scores_valid_and_clear_error():
+    record = ThreatRecord(
+        id="t-upd",
+        threat="Brute Force",
+        affected_assets="SSH Bastion",
+        security_measures="Fail2Ban",
+        status=EvaluationStatus.ERROR,
+        error_message="Previous transient failure",
+    )
+
+    returned = record.update_scores(
+        likelihood=3,
+        impact=4,
+        status=EvaluationStatus.EVALUATED,
+        clear_error=True,
+    )
+    assert returned is record
+    assert record.likelihood == 3
+    assert record.impact == 4
+    assert record.risk_factor == 12
+    assert record.status == EvaluationStatus.EVALUATED
+    assert record.error_message is None
+
+    record.update_scores(likelihood=5)
+    assert record.likelihood == 5
+    assert record.impact == 4
+    assert record.risk_factor == 20
+
+
+@pytest.mark.parametrize(
+    "bad_kwargs",
+    [
+        {"likelihood": 0},
+        {"likelihood": 6},
+        {"impact": 0},
+        {"impact": 9},
+        {"likelihood": True},
+        {"impact": "4"},
+    ],
+)
+def test_threat_record_update_scores_invalid_values(bad_kwargs):
+    record = ThreatRecord(
+        id="t-bad",
+        threat="SQL Injection",
+        affected_assets="Web App",
+        security_measures="WAF",
+        likelihood=2,
+        impact=3,
+    )
+    with pytest.raises(ValueError):
+        record.update_scores(**bad_kwargs)
+    assert record.likelihood == 2
+    assert record.impact == 3
+    assert record.risk_factor == 6

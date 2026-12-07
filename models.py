@@ -64,6 +64,38 @@ class ThreatRecord(BaseModel):
         self.risk_factor = self.likelihood * self.impact
         return self
 
+    def update_scores(
+        self,
+        likelihood: Optional[int] = None,
+        impact: Optional[int] = None,
+        status: Optional[EvaluationStatus] = None,
+        clear_error: bool = False,
+    ) -> "ThreatRecord":
+        """Aggiorna in modo validato e atomico i punteggi e lo stato della minaccia."""
+        for field_name, value in (("likelihood", likelihood), ("impact", impact)):
+            if value is not None:
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, int)
+                    or not (1 <= value <= 5)
+                ):
+                    raise ValueError(
+                        f"{field_name} deve essere un intero compreso tra 1 e 5, ricevuto: {value!r}"
+                    )
+
+        if likelihood is not None:
+            self.likelihood = likelihood
+        if impact is not None:
+            self.impact = impact
+        self.risk_factor = self.likelihood * self.impact
+
+        if status is not None:
+            self.status = status
+        if clear_error:
+            self.error_message = None
+
+        return self
+
 
 class ExtractedAssetRecord(BaseModel):
     name: NonEmptyStr = Field(

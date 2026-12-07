@@ -12,6 +12,7 @@ from storage.file_utils import (
     ensure_safe_path,
     get_path_lock,
     sanitize_safe_name,
+    strict_sanitize_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -140,8 +141,8 @@ class ChatRepository:
         Rinomina una chat esistente.
         Restituisce una tupla (successo: bool, nome_finale_o_errore: str).
         """
-        clean_new = self._sanitize_filename(new_name).strip()
-        if not clean_new:
+        clean_new = strict_sanitize_name(new_name)
+        if clean_new is None:
             return (
                 False,
                 "Il nuovo nome non è valido o contiene solo caratteri non ammessi.",

@@ -7,7 +7,7 @@ import os
 import re
 import tempfile
 import threading
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -19,8 +19,8 @@ _DOT_RUNS_RE = re.compile(r"\.{2,}")
 
 
 def get_path_lock(filepath: str) -> threading.RLock:
-    """Return a re-entrant lock bound to the normalized absolute path."""
-    key = os.path.abspath(filepath)
+    """Return a re-entrant lock bound to the normalized real path."""
+    key = os.path.realpath(filepath)
     with _PATH_LOCKS_GUARD:
         lock = _PATH_LOCKS.get(key)
         if lock is None:
@@ -29,17 +29,26 @@ def get_path_lock(filepath: str) -> threading.RLock:
         return lock
 
 
+def strict_sanitize_name(
+    name: str,
+    max_length: int = 100,
+) -> Optional[str]:
+    """Sanitize a user-supplied name into a safe filesystem component, or return None if empty."""
+    cleaned = _ILLEGAL_CHARS_RE.sub("", name)
+    cleaned = _DOT_RUNS_RE.sub("", cleaned)
+    cleaned = cleaned.strip(" .")
+    if max_length > 0 and len(cleaned) > max_length:
+        cleaned = cleaned[:max_length].strip(" .")
+    return cleaned or None
+
+
 def sanitize_safe_name(
     name: str,
     fallback_prefix: str = "chat",
     max_length: int = 100,
 ) -> str:
     """Sanitize a user-supplied name into a safe filesystem component."""
-    cleaned = _ILLEGAL_CHARS_RE.sub("", name)
-    cleaned = _DOT_RUNS_RE.sub("", cleaned)
-    cleaned = cleaned.strip(" .")
-    if max_length > 0 and len(cleaned) > max_length:
-        cleaned = cleaned[:max_length].strip(" .")
+    cleaned = strict_sanitize_name(name, max_length=max_length)
     if not cleaned:
         return f"{fallback_prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     return cleaned

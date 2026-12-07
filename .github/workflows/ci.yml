@@ -39,6 +39,9 @@ jobs:
           pip install -r requirements-dev.txt
           python -m spacy download en_core_web_sm
 
+      - name: Lint code with Ruff
+        run: ruff check --select F,E9 .
+
       - name: Check code formatting with Black
         run: black --check .
 

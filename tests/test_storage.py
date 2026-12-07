@@ -6,7 +6,13 @@ import pytest
 
 from models import BotStateEnum, SessionStateData
 from storage.chat_repository import ChatRepository
-from storage.file_utils import atomic_write_json, ensure_safe_path, sanitize_safe_name
+from storage.file_utils import (
+    atomic_write_json,
+    ensure_safe_path,
+    get_path_lock,
+    sanitize_safe_name,
+    strict_sanitize_name,
+)
 from storage.session_repository import SessionRepository
 
 
@@ -90,9 +96,10 @@ def test_chat_repository_crud_and_sorting(tmp_path):
         f.write("{broken")
     assert repo.load_chat("broken") == []
 
-    ok, msg = repo.rename_chat(c3, "///")
-    assert ok is True
-    assert msg.startswith("chat_")
+    for invalid_name in ("///", "..", ".", "   "):
+        ok, msg = repo.rename_chat(c3, invalid_name)
+        assert ok is False
+        assert "non è valido" in msg
 
     ok, msg = repo.rename_chat("missing_chat", "NewName")
     assert ok is False
@@ -257,3 +264,22 @@ def test_sanitize_safe_name_edge_cases():
     assert len(sanitize_safe_name("x" * 200, max_length=50)) == 50
     fallback = sanitize_safe_name("...", fallback_prefix="session")
     assert fallback.startswith("session_")
+
+
+def test_strict_sanitize_name():
+    assert strict_sanitize_name("  Valid Name?  ") == "Valid Name"
+    assert strict_sanitize_name("x" * 150, max_length=40) == "x" * 40
+    for empty_or_illegal in ("///", "..", ".", "   ", ""):
+        assert strict_sanitize_name(empty_or_illegal) is None
+
+
+def test_get_path_lock_normalizes_symlinks_via_realpath(tmp_path):
+    target = tmp_path / "real_target.json"
+    target.write_text("{}", encoding="utf-8")
+    symlink = tmp_path / "alias_target.json"
+    try:
+        symlink.symlink_to(target)
+    except OSError:
+        pytest.skip("Symlink creation not supported in this environment")
+
+    assert get_path_lock(str(symlink)) is get_path_lock(str(target))
