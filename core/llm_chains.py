@@ -1,6 +1,7 @@
 from typing import Any, Optional
 
 from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import Runnable
 from langchain_ollama import ChatOllama
 
 import config
@@ -59,7 +60,7 @@ class LLMChainFactory:
 
         return ChatOllama(**kwargs)
 
-    def get_classification_chain(self) -> Any:
+    def get_classification_chain(self) -> Runnable[Any, Any]:
         llm = self.get_llm()
 
         tmpl = ChatPromptTemplate.from_messages(
@@ -71,7 +72,7 @@ class LLMChainFactory:
 
         return tmpl | llm.with_structured_output(models.TypeOfMeasures)
 
-    def get_likelihood_chain(self) -> Any:
+    def get_likelihood_chain(self) -> Runnable[Any, Any]:
         llm = self.get_llm()
 
         tmpl = ChatPromptTemplate.from_messages(
@@ -82,7 +83,7 @@ class LLMChainFactory:
         ).partial(likelihood_examples=prompt.LIKELIHOOD_EXAMPLES)
         return tmpl | llm.with_structured_output(models.LikelihoodOutput)
 
-    def get_impact_chain(self) -> Any:
+    def get_impact_chain(self) -> Runnable[Any, Any]:
         llm = self.get_llm()
 
         tmpl = ChatPromptTemplate.from_messages(
@@ -93,7 +94,7 @@ class LLMChainFactory:
         ).partial(impact_examples=prompt.IMPACT_EXAMPLES)
         return tmpl | llm.with_structured_output(models.ImpactOutput)
 
-    def get_synthesis_chain(self) -> Any:
+    def get_synthesis_chain(self) -> Runnable[Any, Any]:
         llm = self.get_llm()
 
         tmpl = ChatPromptTemplate.from_messages(
@@ -104,7 +105,7 @@ class LLMChainFactory:
         )
         return tmpl | llm.with_structured_output(models.SynthesisOutput)
 
-    def get_intent_chain(self) -> Any:
+    def get_intent_chain(self) -> Runnable[Any, Any]:
         llm = self.get_llm(num_predict=300)
         tmpl = ChatPromptTemplate.from_messages(
             [
@@ -114,7 +115,7 @@ class LLMChainFactory:
         ).partial(intent_examples=prompt.INTENT_EXAMPLES)
         return tmpl | llm.with_structured_output(models.IntentOutput)
 
-    def get_rag_info_chain(self) -> Any:
+    def get_rag_info_chain(self) -> Runnable[Any, Any]:
         llm = self.get_llm()
         tmpl = ChatPromptTemplate.from_messages(
             [
@@ -124,7 +125,7 @@ class LLMChainFactory:
         )
         return tmpl | llm
 
-    def get_asset_extraction_chain(self) -> Any:
+    def get_asset_extraction_chain(self) -> Runnable[Any, Any]:
         llm = self.get_llm(
             num_predict=2048,
             temperature=0.0,
@@ -139,7 +140,7 @@ class LLMChainFactory:
         ).partial(asset_extraction_examples=prompt.ASSET_EXTRACTION_EXAMPLES)
         return tmpl | llm.with_structured_output(models.AssetExtractionOutput)
 
-    def get_asset_description_chain(self) -> Any:
+    def get_asset_description_chain(self) -> Runnable[Any, Any]:
         llm = self.get_llm(
             num_predict=2048,
             temperature=0.0,
@@ -152,4 +153,19 @@ class LLMChainFactory:
                 ("human", prompt.HUMAN_PROMPT_ASSET_DESCRIPTION),
             ]
         ).partial(asset_description_examples=prompt.ASSET_DESCRIPTION_EXAMPLES)
+        return tmpl | llm.with_structured_output(models.AssetDescriptionsOutput)
+
+    def get_contextual_asset_extraction_chain(self) -> Runnable[Any, Any]:
+        llm = self.get_llm(
+            num_predict=2048,
+            temperature=0.0,
+            seed=42,
+            num_ctx=max(self.num_ctx, 8192),
+        )
+        tmpl = ChatPromptTemplate.from_messages(
+            [
+                ("system", prompt.CONTEXTUAL_ASSET_EXTRACTION_SYSTEM_PROMPT),
+                ("human", prompt.HUMAN_PROMPT_CONTEXTUAL_ASSET_EXTRACTION),
+            ]
+        ).partial(contextual_asset_examples=prompt.CONTEXTUAL_ASSET_EXAMPLES)
         return tmpl | llm.with_structured_output(models.AssetDescriptionsOutput)

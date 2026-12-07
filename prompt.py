@@ -1,3 +1,27 @@
+import re
+from typing import Optional
+
+_XML_DELIMITER_PATTERN = re.compile(
+    r"<(/?(?:user_input|rag_context|general_context|custom_rules|document_context|"
+    r"current_state|current_assessment|extracted_entities|assessment_input|"
+    r"reasonings|clusters_data|assets_list)(?:\s[^>]*)?)>",
+    re.IGNORECASE,
+)
+
+
+def sanitize_xml_content(text: str, max_chars: Optional[int] = None) -> str:
+    """Neutralizza i tag XML delimitatori noti e tronca opzionalmente a max_chars."""
+    if not text:
+        return ""
+    cleaned = _XML_DELIMITER_PATTERN.sub(r"&lt;\1&gt;", text)
+    if max_chars is not None and max_chars >= 0 and len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rstrip() + "\n...[truncated]"
+    return cleaned
+
+
+HUMAN_PROMPT_USER_INPUT = "<user_input>\n{input}\n</user_input>"
+
+
 CLASSIFICATION_EXAMPLES = """
 Input: threat="Ransomware infection", affected_assets="Core application servers", security_measures="Next-Gen Firewall, Offline Backups, Security Awareness Training"
 
@@ -469,11 +493,6 @@ CURRENT PARAMETERS STATE:
 - security_measures: {current_measures}
 </current_state>
 
-USER INPUT:
-<user_input>
-{input}
-</user_input>
-
 EXTRACTION RULES:
 1. Extract 'threat', 'affected_assets', and 'security_measures' strictly from <user_input> (understanding both English and Italian phrasing).
 2. If a parameter is newly specified or updated in <user_input>, use the new value.
@@ -496,11 +515,6 @@ You MUST respond strictly with a valid JSON object matching this structure:
 REEVALUATE_EXTRACTOR_PROMPT = """You are a cybersecurity entity and rule extractor supporting analyst inputs in both English and Italian.
 
 Your task is to identify which threats need re-evaluation based on filter criteria, and extract any new observation, rule, or constraint provided by the analyst.
-
-USER INPUT:
-<user_input>
-{input}
-</user_input>
 
 EXTRACTED ENTITIES FROM INTENT:
 <extracted_entities>
@@ -543,11 +557,6 @@ CURRENT THREAT ASSESSMENT:
 - Impact Reasoning: {impact_reasoning}
 - Risk Factor: {risk_factor}/25 ({risk_label})
 </current_assessment>
-
-USER INPUT:
-<user_input>
-{input}
-</user_input>
 
 EXTRACTION & DISCUSSION RULES:
 1. Set "is_finished" to true when the user wants to finalize, confirm, save, or close the discussion, OR expresses satisfaction/completion with no further questions or changes requested (e.g., "looks good", "we are done", "close", "confirm", "save", "that's all", "ok thanks", "conferma", "va bene così", "perfetto così", "chiudi", "salva", "fatto", "fine", "no further changes"). Set "is_finished" to false ONLY if the user is requesting a new change, asking a question, or opening the discussion.
