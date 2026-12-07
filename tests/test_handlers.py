@@ -463,6 +463,8 @@ def test_handle_discuss_modify_flows(mock_prompt_cls, sample_threat_factory):
         impact=4,
         risk_factor=12,
     )
+    rec.preventive_measures = "WAF"
+    rec.mitigative_measures = "Logging"
     state = SessionStateData(assessment_results=[rec])
 
     nf_resp, _ = handle_discuss_modify(

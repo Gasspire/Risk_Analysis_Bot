@@ -10,7 +10,8 @@ from llm_handler.handlers.schemas import ReevaluateExtractionSchema
 from models import EvaluationStatus, SessionStateData, ThreatRecord
 
 _NUMERIC_FILTER_PATTERN = re.compile(
-    r"\b(impact|impatto|likelihood|probabilit[aà]|verosimiglianza|risk_factor|risk\s+factor|fattore\s+di\s+rischio|rischio)\b"
+    r"\b(impact|impatto|likelihood|probabilit[aà]|verosimiglianza|risk_factor|risk\s+factor|fattore\s+di\s+rischio|rischio)"
+    r"(?:\s+(?:score|punteggio|level|livello))?"
     r"\s*(>=|<=|==|=|>|<)\s*(\d+)",
     flags=re.IGNORECASE,
 )
@@ -25,6 +26,23 @@ _FILTER_STOPWORDS = {
     "le",
     "lo",
     "un",
+    "con",
+    "per",
+    "del",
+    "dei",
+    "delle",
+    "dello",
+    "degli",
+    "nel",
+    "sul",
+    "all",
+    "tutti",
+    "tutte",
+    "solo",
+    "che",
+    "una",
+    "uno",
+    "sono",
     "of",
     "to",
     "on",
@@ -33,6 +51,33 @@ _FILTER_STOPWORDS = {
     "or",
     "an",
     "is",
+    "and",
+    "the",
+    "for",
+    "with",
+    "from",
+    "that",
+    "this",
+    "only",
+}
+
+_METRIC_NOISE_WORDS = {
+    "impact",
+    "impatto",
+    "likelihood",
+    "probabilita",
+    "probabilità",
+    "verosimiglianza",
+    "risk",
+    "rischio",
+    "factor",
+    "fattore",
+    "score",
+    "punteggio",
+    "minacce",
+    "minaccia",
+    "threats",
+    "threat",
 }
 
 _KNOWN_FILTER_FIELDS = {
@@ -48,37 +93,50 @@ _KNOWN_FILTER_FIELDS = {
 def filter_threats_by_condition(
     records: List[ThreatRecord], condition: str
 ) -> List[ThreatRecord]:
-    """Filtra i ThreatRecord in base a una condizione numerica su impact, likelihood o risk_factor."""
+    """Filtra i ThreatRecord in base a una o più condizioni numeriche su impact, likelihood o risk_factor."""
     if not condition:
         return []
 
-    match = _NUMERIC_FILTER_PATTERN.search(condition)
-    if not match:
+    matches = list(_NUMERIC_FILTER_PATTERN.finditer(condition))
+    if not matches:
         return []
 
-    raw_field, operator, raw_threshold = match.groups()
-    field_key = raw_field.lower().strip()
-    threshold = int(raw_threshold)
+    predicates = []
+    for match in matches:
+        raw_field, operator, raw_threshold = match.groups()
+        field_key = raw_field.lower().strip()
+        threshold = int(raw_threshold)
 
-    if field_key in ("impact", "impatto"):
-        attr = "impact"
-    elif field_key in ("likelihood", "probabilita", "probabilità", "verosimiglianza"):
-        attr = "likelihood"
-    else:
-        attr = "risk_factor"
+        if field_key in ("impact", "impatto"):
+            attr = "impact"
+        elif field_key in (
+            "likelihood",
+            "probabilita",
+            "probabilità",
+            "verosimiglianza",
+        ):
+            attr = "likelihood"
+        else:
+            attr = "risk_factor"
 
-    def _matches(val: int) -> bool:
-        if operator == ">=":
-            return val >= threshold
-        if operator == "<=":
-            return val <= threshold
-        if operator in ("==", "="):
-            return val == threshold
-        if operator == ">":
-            return val > threshold
-        return val < threshold
+        predicates.append((attr, operator, threshold))
 
-    return [r for r in records if _matches(getattr(r, attr))]
+    def _matches_all(record: ThreatRecord) -> bool:
+        for attr, operator, threshold in predicates:
+            val = getattr(record, attr)
+            if operator == ">=" and not (val >= threshold):
+                return False
+            if operator == "<=" and not (val <= threshold):
+                return False
+            if operator in ("==", "=") and not (val == threshold):
+                return False
+            if operator == ">" and not (val > threshold):
+                return False
+            if operator == "<" and not (val < threshold):
+                return False
+        return True
+
+    return [r for r in records if _matches_all(r)]
 
 
 def _resolve_filter_keyword(
@@ -131,20 +189,48 @@ def handle_reevaluate_filtered(
     filter_value = _resolve_filter_keyword(entities, extracted_filter_kw)
     filter_condition = clean_optional_str(entities.get("filter_condition")) or ""
 
-    keywords: List[str] = []
-    if filter_value:
-        keywords = [
-            cleaned_k
-            for raw_k in filter_value.replace(",", " ").split()
-            if len(cleaned_k := raw_k.strip().lower()) >= 2
-            and cleaned_k not in _FILTER_STOPWORDS
-        ]
-
     numeric_expr = ""
     if filter_condition:
         numeric_expr = filter_condition
     elif user_input and _NUMERIC_FILTER_PATTERN.search(user_input):
         numeric_expr = user_input
+
+    keywords: List[str] = []
+    if filter_value:
+        for raw_k in filter_value.replace(",", " ").split():
+            cleaned_k = raw_k.strip(" '\".,;:!?()[]{}").lower()
+            if (
+                len(cleaned_k) >= 2
+                and cleaned_k not in _FILTER_STOPWORDS
+                and not (numeric_expr and cleaned_k in _METRIC_NOISE_WORDS)
+            ):
+                keywords.append(cleaned_k)
+
+    raw_filter_target = clean_optional_str(entities.get("filter_target"))
+    target_field = (
+        raw_filter_target.lower()
+        if raw_filter_target
+        and raw_filter_target.lower()
+        in {"affected_assets", "threat", "security_measures"}
+        else None
+    )
+
+    def _keyword_matches_record(kw: str, record: ThreatRecord) -> bool:
+        if target_field is not None:
+            haystack = str(getattr(record, target_field, "")).lower()
+        else:
+            haystack = f"{record.affected_assets} {record.threat} {record.security_measures}".lower()
+
+        def _match_token(tok: str) -> bool:
+            if len(tok) <= 4:
+                return bool(re.search(rf"\b{re.escape(tok)}\b", haystack))
+            return tok in haystack
+
+        if _match_token(kw):
+            return True
+        if kw.endswith("s") and len(kw) >= 5 and _match_token(kw[:-1]):
+            return True
+        return False
 
     matched_records: List[ThreatRecord] = []
 
@@ -152,12 +238,7 @@ def handle_reevaluate_filtered(
         keyword_matches = [
             r
             for r in state.assessment_results
-            if any(
-                k in r.affected_assets.lower()
-                or k in r.threat.lower()
-                or k in r.security_measures.lower()
-                for k in keywords
-            )
+            if any(_keyword_matches_record(k, r) for k in keywords)
         ]
         matched_records = (
             filter_threats_by_condition(keyword_matches, numeric_expr)

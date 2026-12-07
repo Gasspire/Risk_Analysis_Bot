@@ -28,6 +28,9 @@ def render_assets_tab(
 ) -> None:
     """Render the extracted assets inventory and extraction controls tab."""
     st.subheader("Lista Globale degli Asset Estratti")
+    flash_success = st.session_state.pop("assets_flash_success", None)
+    if flash_success:
+        st.success(flash_success)
 
     mode_supported = supports_kwarg(asset_extractor.extract_assets_pipeline, "mode")
     mode_options = ["contextual", "clustering"]
@@ -78,11 +81,16 @@ def render_assets_tab(
                         )
                         state.extracted_assets = merged_assets
                         repository.save(state)
-                        st.success(
+                        st.session_state["assets_flash_success"] = (
                             f"Estrazione completata: {len(res.described_assets)} asset individuati "
                             f"({added_count} nuovi aggiunti alla lista globale)."
                         )
                         st.rerun()
+                    elif getattr(res, "failed_chunks", 0) > 0:
+                        st.error(
+                            f"Errore LLM durante l'estrazione su {res.failed_chunks} segmenti: "
+                            f"{getattr(res, 'last_error', 'errore sconosciuto')}"
+                        )
                     else:
                         st.warning(
                             "Nessun asset rilevato nei documenti o nel contesto generale."

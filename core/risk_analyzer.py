@@ -15,6 +15,7 @@ from models import (
     ThreatRecord,
     TypeOfMeasures,
 )
+import prompt
 from core.llm_chains import LLMChainFactory
 from core.rag_engine import RAGEngine
 
@@ -74,7 +75,10 @@ class RiskAnalyzer:
         )
         for attempt in retrying:
             with attempt:
-                return chain.invoke(payload)
+                res = chain.invoke(payload)
+                if res is None:
+                    raise ValueError("LLM returned empty structured output (None).")
+                return res
 
     @staticmethod
     def _select_conservative_mode(scores: List[int]) -> int:
@@ -109,13 +113,20 @@ class RiskAnalyzer:
 
     @staticmethod
     def _measure_matches(measure_name: str, measures_lower: str) -> bool:
-        """Verifica se una misura classificata corrisponde all'input (substring o >=60% token)."""
+        """Verifica se una misura classificata corrisponde all'input (substring, acronimo o >=60% token)."""
         cleaned = measure_name.strip().lower()
         if not cleaned:
             return False
         if cleaned in measures_lower:
             return True
-        tokens = re.findall(r"[a-zA-Z0-9]{3,}", cleaned)
+        words = re.findall(r"\w+", cleaned)
+        if len(words) >= 2:
+            acronym = "".join(w[0] for w in words)
+            if len(acronym) >= 2 and re.search(
+                rf"\b{re.escape(acronym)}\b", measures_lower
+            ):
+                return True
+        tokens = re.findall(r"\w{3,}", cleaned)
         if not tokens:
             return False
         matched = sum(1 for tok in tokens if tok in measures_lower)
@@ -131,16 +142,17 @@ class RiskAnalyzer:
         query_class = f"Security Measures: {measures} | Threat: {threat}"
         rag_context = self.rag_engine.retrieve_context(query_class)
 
+        sanitize = getattr(prompt, "sanitize_xml_content", lambda txt, **kw: txt)
         try:
             res_class = cast(
                 TypeOfMeasures,
                 self._invoke_with_retry(
                     self.classification_chain,
                     {
-                        "rag_context": rag_context,
-                        "threat": threat,
-                        "affected_assets": assets,
-                        "security_measures": measures,
+                        "rag_context": sanitize(rag_context),
+                        "threat": sanitize(threat),
+                        "affected_assets": sanitize(assets),
+                        "security_measures": sanitize(measures),
                     },
                 ),
             )
@@ -151,6 +163,13 @@ class RiskAnalyzer:
                 if m.measure_name
                 and self._measure_matches(m.measure_name, measures_lower)
             ]
+            if not valid_measures:
+                logger.warning(
+                    "Nessuna misura valida estratta per '%s' nonostante input valorizzato; fallback conservativo.",
+                    threat,
+                )
+                return measures, measures
+
             prev_list = [m.measure_name for m in valid_measures if m.is_preventive]
             mit_list = [m.measure_name for m in valid_measures if m.is_mitigative]
 
@@ -172,21 +191,24 @@ class RiskAnalyzer:
         rules_l: str,
         general_context: str,
     ) -> LikelihoodOutput:
+        sanitize = getattr(prompt, "sanitize_xml_content", lambda txt, **kw: txt)
         try:
-            return cast(
-                LikelihoodOutput,
-                self._invoke_with_retry(
-                    self.likelihood_chain,
-                    {
-                        "general_context": general_context,
-                        "rag_context": rag_context,
-                        "threat": threat,
-                        "affected_assets": assets,
-                        "security_measures": preventive_measures,
-                        "analyst_custom_rules": rules_l,
-                    },
-                ),
+            res = self._invoke_with_retry(
+                self.likelihood_chain,
+                {
+                    "general_context": sanitize(general_context),
+                    "rag_context": sanitize(rag_context),
+                    "threat": sanitize(threat),
+                    "affected_assets": sanitize(assets),
+                    "security_measures": sanitize(preventive_measures),
+                    "analyst_custom_rules": sanitize(rules_l),
+                },
             )
+            if not isinstance(res, LikelihoodOutput):
+                raise TypeError(
+                    f"Unexpected LikelihoodOutput type: {type(res).__name__}"
+                )
+            return res
         except Exception as e:
             logger.error("Errore calcolo Likelihood per '%s': %s", threat, e)
             raise RiskEvaluationError(
@@ -202,21 +224,22 @@ class RiskAnalyzer:
         rules_i: str,
         general_context: str,
     ) -> ImpactOutput:
+        sanitize = getattr(prompt, "sanitize_xml_content", lambda txt, **kw: txt)
         try:
-            return cast(
-                ImpactOutput,
-                self._invoke_with_retry(
-                    self.impact_chain,
-                    {
-                        "general_context": general_context,
-                        "rag_context": rag_context,
-                        "threat": threat,
-                        "affected_assets": assets,
-                        "security_measures": mitigative_measures,
-                        "analyst_custom_rules": rules_i,
-                    },
-                ),
+            res = self._invoke_with_retry(
+                self.impact_chain,
+                {
+                    "general_context": sanitize(general_context),
+                    "rag_context": sanitize(rag_context),
+                    "threat": sanitize(threat),
+                    "affected_assets": sanitize(assets),
+                    "security_measures": sanitize(mitigative_measures),
+                    "analyst_custom_rules": sanitize(rules_i),
+                },
             )
+            if not isinstance(res, ImpactOutput):
+                raise TypeError(f"Unexpected ImpactOutput type: {type(res).__name__}")
+            return res
         except Exception as e:
             logger.error("Errore calcolo Impact per '%s': %s", threat, e)
             raise RiskEvaluationError(
@@ -226,14 +249,15 @@ class RiskAnalyzer:
     def synthesize_reasoning(
         self, threat: str, type_score: str, final_score: int, reasonings: List[str]
     ) -> str:
-        formatted_reasonings = "\n".join(f"- {r}" for r in reasonings)
+        sanitize = getattr(prompt, "sanitize_xml_content", lambda txt, **kw: txt)
+        formatted_reasonings = "\n".join(f"- {sanitize(r)}" for r in reasonings)
         try:
             res = cast(
                 SynthesisOutput,
                 self._invoke_with_retry(
                     self.synthesis_chain,
                     {
-                        "threat": threat,
+                        "threat": sanitize(threat),
                         "type": type_score,
                         "final_score": final_score,
                         "reasonings": formatted_reasonings,

@@ -470,6 +470,8 @@ def test_extract_relevant_snippets_skips_oversized_first_paragraph():
 
 def test_get_nlp_thread_safety(tmp_path):
     extractor, _, _ = _make_extractor(tmp_path)
+    extractor.spacy_model = "test_shared_spacy_model"
+    AssetExtractor._SHARED_NLP_CACHE.pop("test_shared_spacy_model", None)
     fake_nlp = MagicMock()
     load_calls = 0
 
@@ -479,12 +481,15 @@ def test_get_nlp_thread_safety(tmp_path):
         load_calls += 1
         return fake_nlp
 
-    with patch("core.asset_extractor.spacy.load", side_effect=_slow_spacy_load):
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            results = list(pool.map(lambda _: extractor._get_nlp(), range(8)))
+    try:
+        with patch("core.asset_extractor.spacy.load", side_effect=_slow_spacy_load):
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(lambda _: extractor._get_nlp(), range(8)))
 
-    assert load_calls == 1
-    assert all(res is fake_nlp for res in results)
+        assert load_calls == 1
+        assert all(res is fake_nlp for res in results)
+    finally:
+        AssetExtractor._SHARED_NLP_CACHE.pop("test_shared_spacy_model", None)
 
 
 def test_contextual_strategy_uses_factory_chain_and_retries(tmp_path):

@@ -1,6 +1,7 @@
 import logging
 from typing import Tuple, Optional, cast
 from models import SessionStateData, BotStateEnum, IntentOutput, IntentType
+import prompt
 from core.rag_engine import RAGEngine
 from core.risk_analyzer import RiskAnalyzer
 from core.llm_chains import LLMChainFactory
@@ -141,9 +142,10 @@ class RiskAgentExecutor:
             entities = {}
         else:
             try:
+                sanitize = getattr(prompt, "sanitize_xml_content", lambda t, **kw: t)
                 intent_res: IntentOutput = cast(
                     IntentOutput,
-                    self.intent_chain.invoke({"input": user_input}),
+                    self.intent_chain.invoke({"input": sanitize(user_input)}),
                 )
                 intent = intent_res.intent
                 entities = intent_res.extracted_entities or {}

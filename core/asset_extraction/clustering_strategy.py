@@ -323,7 +323,17 @@ class ClusteringAssetStrategy:
         if not clusters:
             return []
 
-        multi = [c for c in clusters if len(c.terms) >= min_cluster_size]
+        multi = [
+            SemanticCluster(
+                cluster_id=c.cluster_id,
+                terms=list(c.terms),
+                embeddings=c.embeddings.copy(),
+                centroid=c.centroid.copy(),
+                cohesion_score=c.cohesion_score,
+            )
+            for c in clusters
+            if len(c.terms) >= min_cluster_size
+        ]
         singletons = [c for c in clusters if len(c.terms) < min_cluster_size]
 
         if multi and singletons:

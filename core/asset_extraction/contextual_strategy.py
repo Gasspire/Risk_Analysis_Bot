@@ -55,21 +55,9 @@ class ContextualAssetStrategy:
         )
 
     def _build_chain(self) -> Any:
-        has_factory_method = callable(
-            getattr(
-                type(self.chain_factory),
-                "get_contextual_asset_extraction_chain",
-                None,
-            )
-        ) or (
-            hasattr(self.chain_factory, "_spec_class")
-            and self.chain_factory._spec_class is not None
-            and hasattr(
-                self.chain_factory._spec_class,
-                "get_contextual_asset_extraction_chain",
-            )
-        )
-        if has_factory_method:
+        from core.llm_chains import LLMChainFactory
+
+        if isinstance(self.chain_factory, LLMChainFactory):
             return self.chain_factory.get_contextual_asset_extraction_chain()
 
         system_prompt = (
@@ -122,17 +110,27 @@ class ContextualAssetStrategy:
             try:
                 for attempt in retrying:
                     with attempt:
+                        sanitize = getattr(
+                            prompt, "sanitize_xml_content", lambda txt, **kw: txt
+                        )
                         response = cast(
                             Optional[AssetDescriptionsOutput],
                             chain.invoke(
                                 {
-                                    "general_context": general_context
-                                    or "None provided.",
-                                    "document_context": chunk,
+                                    "general_context": sanitize(
+                                        general_context or "None provided."
+                                    ),
+                                    "document_context": sanitize(chunk),
                                 }
                             ),
                         )
+                        if response is None:
+                            raise ValueError(
+                                "LLM returned empty structured output (None)."
+                            )
             except Exception as exc:
+                result.failed_chunks += 1
+                result.last_error = str(exc)
                 logger.warning(
                     "Errore LLM nell'estrazione contestuale sul chunk %d/%d: %s",
                     idx + 1,

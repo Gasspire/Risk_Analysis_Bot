@@ -8,6 +8,7 @@ import streamlit as st
 from llm_handler.formatting import get_risk_indicator
 from models import EvaluationStatus, SessionStateData, ThreatRecord
 from ui.helpers import (
+    clear_report_widget_keys,
     export_threats_to_csv,
     export_threats_to_json,
     supports_kwarg,
@@ -66,12 +67,10 @@ def _run_batch_evaluation(
         state.assessment_results = updated_records
 
     repository.save(state)
-    for rec in state.assessment_results:
-        st.session_state.pop(f"l_{rec.id}", None)
-        st.session_state.pop(f"i_{rec.id}", None)
+    clear_report_widget_keys(st.session_state)
     progress_bar.progress(1.0)
     status_text.empty()
-    st.success("Valutazione completata.")
+    st.session_state["report_flash_success"] = "Valutazione completata."
     st.rerun()
 
 
@@ -81,6 +80,9 @@ def render_report_tab(
     risk_analyzer: Any,
 ) -> None:
     """Render the threat assessment report tab."""
+    flash_success = st.session_state.pop("report_flash_success", None)
+    if flash_success:
+        st.success(flash_success)
     if not state.assessment_results:
         st.info("Nessuna minaccia caricata.")
         return
@@ -172,13 +174,14 @@ def render_report_tab(
                         new_l_int = int(new_l)
                         new_i_int = int(new_i)
                         if new_l_int != record.likelihood or new_i_int != record.impact:
-                            record.likelihood = new_l_int
-                            record.impact = new_i_int
-                            record.risk_factor = new_l_int * new_i_int
-                            record.status = EvaluationStatus.EVALUATED
-                            record.error_message = None
+                            record.update_scores(
+                                likelihood=new_l_int,
+                                impact=new_i_int,
+                                status=EvaluationStatus.EVALUATED,
+                                clear_error=True,
+                            )
 
         if submitted:
             repository.save(state)
-            st.success("Modifiche salvate con successo.")
+            st.session_state["report_flash_success"] = "Modifiche salvate con successo."
             st.rerun()

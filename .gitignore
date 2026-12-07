@@ -34,7 +34,6 @@ knowledge_base/
 *.db
 session_backup.json
 sessions/
-workspaces/
 *.corrupt*
 .coverage
 coverage.xml

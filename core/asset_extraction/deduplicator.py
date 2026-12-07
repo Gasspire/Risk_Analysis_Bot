@@ -149,7 +149,14 @@ class AssetDeduplicator:
         if len(unique_assets) < 2:
             return unique_assets
 
-        embeddings = self.compute_embeddings_fn(unique_assets)
+        try:
+            embeddings = self.compute_embeddings_fn(unique_assets)
+        except Exception as exc:
+            logger.warning(
+                "Errore nel calcolo embedding per deduplica nomi; uso solo deduplica lessicale: %s",
+                exc,
+            )
+            return unique_assets
         if embeddings.size == 0 or embeddings.shape[0] != len(unique_assets):
             return unique_assets
 
@@ -205,7 +212,14 @@ class AssetDeduplicator:
             return lexical_records
 
         names = [rec.name for rec in lexical_records]
-        embeddings = self.compute_embeddings_fn(names)
+        try:
+            embeddings = self.compute_embeddings_fn(names)
+        except Exception as exc:
+            logger.warning(
+                "Errore nel calcolo embedding per deduplica record; uso solo deduplica lessicale: %s",
+                exc,
+            )
+            return lexical_records
         if embeddings.size == 0 or embeddings.shape[0] != len(lexical_records):
             return lexical_records
 

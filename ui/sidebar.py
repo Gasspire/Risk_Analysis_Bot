@@ -10,6 +10,7 @@ from config import BASE_URL, EMBEDDING_MODEL, MODEL_NAME
 from models import SessionStateData
 from ui.helpers import (
     check_ollama_health,
+    clear_report_widget_keys,
     decode_uploaded_text,
     get_workspace_paths,
     parse_and_validate_threats_json,
@@ -169,12 +170,7 @@ def _render_threats_importer(state: SessionStateData, repository: Any) -> None:
         if imported_records:
             state.assessment_results = imported_records
             refresh_conversational_context(state)
-            for key in [
-                k
-                for k in list(st.session_state.keys())
-                if isinstance(k, str) and k.startswith(("l_", "i_"))
-            ]:
-                st.session_state.pop(key, None)
+            clear_report_widget_keys(st.session_state)
             repository.save(state)
             st.session_state["threats_import_feedback"] = (
                 len(imported_records),
@@ -288,13 +284,13 @@ def render_sidebar(
                         }
                         for f in uploaded_rag
                     ]
+                    added = rag_engine.add_documents_from_texts(text_sources)
                     if workspace_id:
                         rag_docs_dir = get_workspace_paths(
                             workspace_id,
                             getattr(config, "WORKSPACES_DIR", "./workspaces"),
                         )["rag_documents_dir"]
                         save_workspace_rag_documents(rag_docs_dir, text_sources)
-                    added = rag_engine.add_documents_from_texts(text_sources)
                     if added > 0:
                         st.success(f"Aggiunti {added} segmenti al RAG del workspace.")
                     else:

@@ -36,6 +36,8 @@ class AssetExtractor:
     """
 
     VALID_MODES = ("clustering", "contextual")
+    _SHARED_NLP_CACHE: Dict[str, Language] = {}
+    _SHARED_NLP_LOCK = threading.RLock()
 
     def __init__(
         self,
@@ -83,17 +85,23 @@ class AssetExtractor:
         )
 
     def _get_nlp(self) -> Language:
-        """Carica pigramente (lazy load) il modello spaCy configurato."""
+        """Carica pigramente (lazy load) il modello spaCy configurato condividendolo tra workspace."""
         with self._nlp_lock:
-            if self._nlp is None:
-                try:
-                    self._nlp = spacy.load(self.spacy_model)
-                except OSError as exc:
-                    raise RuntimeError(
-                        f"Modello spaCy '{self.spacy_model}' non trovato. "
-                        f"Esegui: python -m spacy download {self.spacy_model}"
-                    ) from exc
-            return self._nlp
+            if self._nlp is not None:
+                return self._nlp
+            with AssetExtractor._SHARED_NLP_LOCK:
+                cached = AssetExtractor._SHARED_NLP_CACHE.get(self.spacy_model)
+                if cached is None:
+                    try:
+                        cached = spacy.load(self.spacy_model)
+                    except OSError as exc:
+                        raise RuntimeError(
+                            f"Modello spaCy '{self.spacy_model}' non trovato. "
+                            f"Esegui: python -m spacy download {self.spacy_model}"
+                        ) from exc
+                    AssetExtractor._SHARED_NLP_CACHE[self.spacy_model] = cached
+                self._nlp = cached
+                return self._nlp
 
     def save_uploaded_documents(self, text_sources: List[Dict[str, str]]) -> int:
         """Salva i documenti caricati nella directory dei documenti di sistema."""

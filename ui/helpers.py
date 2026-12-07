@@ -8,7 +8,7 @@ import logging
 import os
 import re
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, MutableMapping, Optional, Tuple
 
 import requests
 from pydantic import ValidationError
@@ -71,6 +71,16 @@ def sanitize_workspace_id(raw_id: Optional[str]) -> Optional[str]:
     if len(cleaned) < _MIN_WORKSPACE_ID_LEN or len(cleaned) > _MAX_WORKSPACE_ID_LEN:
         return None
     return cleaned
+
+
+def clear_report_widget_keys(session_state: MutableMapping[str, Any]) -> None:
+    """Remove cached ThreatRecord score widget keys (l_*, i_*) from session_state."""
+    for key in [
+        k
+        for k in list(session_state.keys())
+        if isinstance(k, str) and k.startswith(("l_", "i_"))
+    ]:
+        session_state.pop(key, None)
 
 
 def refresh_conversational_context(target_state: SessionStateData) -> None:

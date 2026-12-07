@@ -106,6 +106,8 @@ def _find_matching_threats(
             if word_matches:
                 return _dedupe_records(word_matches)
 
+        return []
+
     user_lower = user_input.lower()
     input_substr = [
         r for r in assessment_results if _term_in_text(r.threat.lower(), user_lower)
@@ -175,6 +177,10 @@ def _format_threat_state(
 ) -> str:
     """Formatta lo stato completo di una minaccia in Markdown."""
     icon, label = get_risk_indicator(record.risk_factor)
+    error_notice = ""
+    if getattr(record, "status", None) == EvaluationStatus.ERROR:
+        err_msg = record.error_message or "LLM evaluation failed."
+        error_notice = f"\n\n> **Evaluation Error:** {err_msg}"
     return (
         f"### {title_prefix}: **{record.threat}**\n\n"
         f"- **Affected Assets:** {record.affected_assets}\n"
@@ -186,6 +192,7 @@ def _format_threat_state(
         f"- 💥 **Impact Score:** {record.impact}/5\n"
         f"  - *Reasoning:* {record.impact_reasoning}\n\n"
         f"**Risk Factor:** {icon} {record.risk_factor}/25 ({label})"
+        f"{error_notice}"
     )
 
 
@@ -383,7 +390,10 @@ def _apply_discussion_changes(
 
     reevaluated = False
     if risk_analyzer is not None and needs_reeval:
-        reclassify = all_measures_changed and not specific_measures_changed
+        reclassify = (all_measures_changed and not specific_measures_changed) or (
+            target_record.preventive_measures == "Non ancora classificate"
+            or target_record.mitigative_measures == "Non ancora classificate"
+        )
         if assets_changed or all_measures_changed or parsed.general_observation:
             eval_l = (parsed.updated_likelihood is None) and (
                 not parsed.keep_likelihood_unchanged
@@ -430,7 +440,13 @@ def _apply_discussion_changes(
                 eval_impact=eval_i,
             )
             reevaluated = True
-            response_text = ""
+            if getattr(target_record, "status", None) == EvaluationStatus.ERROR:
+                response_text = (
+                    f"Re-evaluation failed due to an LLM error ({target_record.error_message or 'unknown error'}). "
+                    "Previous scores have been preserved."
+                )
+            else:
+                response_text = ""
         elif reclassify:
             prev_str, mit_str = risk_analyzer.classify_security_measures(
                 target_record.threat,
@@ -443,23 +459,30 @@ def _apply_discussion_changes(
     updated_l = parsed.updated_likelihood
     updated_i = parsed.updated_impact
     if not reevaluated:
-        if updated_l is None and entities.get("target_parameter") == "likelihood":
+        if (
+            updated_l is None
+            and not parsed.keep_likelihood_unchanged
+            and entities.get("target_parameter") == "likelihood"
+        ):
             val = entities.get("suggested_score")
             if isinstance(val, int) and 1 <= val <= 5:
                 updated_l = val
-        if updated_i is None and entities.get("target_parameter") == "impact":
+        if (
+            updated_i is None
+            and not parsed.keep_impact_unchanged
+            and entities.get("target_parameter") == "impact"
+        ):
             val = entities.get("suggested_score")
             if isinstance(val, int) and 1 <= val <= 5:
                 updated_i = val
 
-    if updated_l is not None:
-        target_record.likelihood = updated_l
-    if updated_i is not None:
-        target_record.impact = updated_i
     if updated_l is not None or updated_i is not None:
-        target_record.status = EvaluationStatus.EVALUATED
-        target_record.error_message = None
-    target_record.risk_factor = target_record.likelihood * target_record.impact
+        target_record.update_scores(
+            likelihood=updated_l,
+            impact=updated_i,
+            status=EvaluationStatus.EVALUATED,
+            clear_error=True,
+        )
 
     if parsed.updated_likelihood_reasoning:
         target_record.likelihood_reasoning = parsed.updated_likelihood_reasoning
@@ -500,28 +523,32 @@ def handle_discuss_modify(
                 f"Current Message:\n{effective_input}"
             )
 
-    parsed = (
-        invoke_structured_prompt(
-            chain_factory=chain_factory,
-            system_prompt=prompt.DISCUSS_MODIFY_PROMPT,
-            payload={
-                "threat": target_record.threat,
-                "affected_assets": target_record.affected_assets,
-                "security_measures": target_record.security_measures,
-                "preventive_measures": target_record.preventive_measures,
-                "mitigative_measures": target_record.mitigative_measures,
-                "likelihood": target_record.likelihood,
-                "likelihood_reasoning": target_record.likelihood_reasoning,
-                "impact": target_record.impact,
-                "impact_reasoning": target_record.impact_reasoning,
-                "risk_factor": target_record.risk_factor,
-                "risk_label": label,
-                "input": prompt_input,
-            },
-            schema_cls=DiscussModifySchema,
-        )
-        or DiscussModifySchema()
+    sanitize = getattr(prompt, "sanitize_xml_content", lambda txt, **kw: txt)
+    parsed = invoke_structured_prompt(
+        chain_factory=chain_factory,
+        system_prompt=prompt.DISCUSS_MODIFY_PROMPT,
+        payload={
+            "threat": sanitize(target_record.threat),
+            "affected_assets": sanitize(target_record.affected_assets),
+            "security_measures": sanitize(target_record.security_measures),
+            "preventive_measures": sanitize(target_record.preventive_measures),
+            "mitigative_measures": sanitize(target_record.mitigative_measures),
+            "likelihood": target_record.likelihood,
+            "likelihood_reasoning": sanitize(target_record.likelihood_reasoning),
+            "impact": target_record.impact,
+            "impact_reasoning": sanitize(target_record.impact_reasoning),
+            "risk_factor": target_record.risk_factor,
+            "risk_label": label,
+            "input": prompt_input,
+        },
+        schema_cls=DiscussModifySchema,
     )
+    if parsed is None:
+        return (
+            "Unable to process your request due to an LLM error. "
+            "Please try again or type `cancel` / `annulla` to abort.",
+            state,
+        )
 
     response_text = _apply_discussion_changes(
         target_record=target_record,
@@ -532,6 +559,11 @@ def handle_discuss_modify(
     )
 
     if parsed.is_finished:
+        if (
+            getattr(target_record, "status", None) == EvaluationStatus.ERROR
+            and "Re-evaluation failed due to an LLM error" in response_text
+        ):
+            return response_text, state
         backup_record = state.active_threat_backup
         state.active_threat_id = None
         state.active_threat_backup = None

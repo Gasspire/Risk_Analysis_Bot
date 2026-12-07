@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Optional
 
 import numpy as np
 
@@ -30,6 +30,8 @@ class AssetExtractionPipelineResult:
     final_assets: List[str] = field(default_factory=list)
     described_assets: List[ExtractedAssetRecord] = field(default_factory=list)
     extraction_mode: str = "clustering"
+    failed_chunks: int = 0
+    last_error: Optional[str] = None
 
 
 from core.asset_extraction.clustering_strategy import (

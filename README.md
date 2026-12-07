@@ -37,7 +37,7 @@ Il sistema è stato testato su uno scenario ad alta criticità: la protezione de
   - **Classificazione Controlli di Sicurezza:** Suddivisione automatica delle misure fornite in **Preventive** (riducono la probabilità prima dell'evento) e **Mitigative** (riducono l'impatto o agevolano la risposta/ripristino).
   - **Calcolo Likelihood (1 - 5):** Valutazione basata su frequenza storica, facilità di esecuzione e controlli preventivi.
   - **Calcolo Impact (1 - 5):** Valutazione dello scenario peggiore (*worst-case*), impatto sulla vita umana, continuità dei servizi essenziali, riservatezza dei dati e controlli mitigativi.
-  - **Risk Factor (1 - 25):** Calcolo della matrice di rischio $P \times I$ con indicazione visiva del livello (Very Low, Low, Medium, High, Critical) e tracciamento esplicito dello stato di valutazione (`PENDING`, `EVALUATED`, `ERROR`).
+  - **Risk Factor (1 - 25):** Calcolo della matrice di rischio $P \times I$ con indicazione visiva del livello (Very low, Low, Medium, High, Very high) e tracciamento esplicito dello stato di valutazione (`PENDING`, `EVALUATED`, `ERROR`).
 
 - **Valutazione Multi-Run, Moda Conservativa e Parallelismo Opzionale:**
   - Supporto per esecuzioni multiple per minaccia (1–10 iterazioni) con salvataggio persistente del parametro.
@@ -179,10 +179,9 @@ Principali variabili disponibili in `.env`:
 | `CORE_KB_DIR` | `./documents_rag` | Directory Knowledge Base iniziale (fallback automatico su `./knowledge_base`) |
 | `ASSET_DOCS_DIR` | `./system_documents` | Directory dei documenti architetturali di sistema |
 | `CHROMA_PERSIST_DIR` | `./chroma_db` | Cartella di persistenza del vector store ChromaDB |
-| `SESSIONS_DIR` | `./sessions` | Directory per il salvataggio delle sessioni isolate per workspace |
-| `CHATS_DIR` | `./chats` | Directory per il salvataggio delle cronologie chat |
+| `SESSIONS_DIR` | `./sessions` | Directory legacy per il salvataggio sessioni (se non si usa `WORKSPACES_DIR`) |
+| `WORKSPACES_DIR` | `./workspaces` | Directory unificata per workspace isolati (`session.json`, `chats/`, `system_documents/`, `documents_rag/`, `chroma_db/`) |
 | `RAG_SCORE_THRESHOLD` | `0.35` | Soglia minima di rilevanza semantica per i risultati RAG |
-| `ASSET_EXTRACTION_MODE` | `clustering` | Strategia backend di fallback (`contextual` o `clustering`); in UI è preselezionata `contextual` |
 | `LOG_LEVEL` | `INFO` | Livello di logging applicativo (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 
 ---

@@ -6,7 +6,7 @@ from typing import Any
 import streamlit as st
 
 from models import SessionStateData
-from ui.helpers import refresh_conversational_context
+from ui.helpers import clear_report_widget_keys, refresh_conversational_context
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +48,7 @@ def render_chat_tab(
                     user_input=prompt_input, state=state
                 )
                 st.session_state.state_data = updated_state
+                clear_report_widget_keys(st.session_state)
                 chat_repository.save_chat(
                     st.session_state.current_chat, updated_state.chat_history
                 )

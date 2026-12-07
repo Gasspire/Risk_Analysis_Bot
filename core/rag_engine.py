@@ -184,7 +184,7 @@ class RAGEngine:
                         Document(
                             page_content=content,
                             metadata={
-                                "source": file_path,
+                                "source": filename,
                                 "scope": "core",
                                 "workspace_id": "__core__",
                             },
@@ -206,6 +206,12 @@ class RAGEngine:
                 loaded = loader.load()
                 for doc in loaded:
                     meta = dict(doc.metadata) if doc.metadata else {}
+                    raw_src = str(meta.get("source", ""))
+                    meta["source"] = os.path.basename(raw_src) if raw_src else "unknown"
+                    raw_src = str(meta.get("source", ""))
+                    meta["source"] = (
+                        os.path.basename(raw_src) if raw_src else "unknown"
+                    )
                     meta["scope"] = "core"
                     meta["workspace_id"] = "__core__"
                     doc.metadata = meta
@@ -246,10 +252,17 @@ class RAGEngine:
             if self._vectorstore is not None:
                 return self._vectorstore
 
-            vectorstore = Chroma(
-                persist_directory=self.persist_dir,
-                embedding_function=self.embeddings,
-            )
+            try:
+                vectorstore = Chroma(
+                    persist_directory=self.persist_dir,
+                    embedding_function=self.embeddings,
+                    collection_metadata={"hnsw:space": "cosine"},
+                )
+            except TypeError:
+                vectorstore = Chroma(
+                    persist_directory=self.persist_dir,
+                    embedding_function=self.embeddings,
+                )
             self._vectorstore = vectorstore
 
             if (
@@ -461,17 +474,32 @@ class RAGEngine:
     def reset_vectorstore(self) -> None:
         """Resetta la collezione del vectorstore e azzera la cache dell'istanza."""
         with self._lock:
-            if self._vectorstore is not None:
+            target = self._vectorstore
+            if target is None and os.path.exists(self.persist_dir):
                 try:
-                    if hasattr(self._vectorstore, "reset_collection"):
-                        self._vectorstore.reset_collection()
-                    elif hasattr(self._vectorstore, "delete_collection"):
-                        self._vectorstore.delete_collection()
+                    target = Chroma(
+                        persist_directory=self.persist_dir,
+                        embedding_function=self.embeddings,
+                    )
+                except Exception as exc:
+                    logger.error(
+                        "Failed to open vectorstore for reset in '%s': %s",
+                        self.persist_dir,
+                        exc,
+                    )
+                    return
+
+            if target is not None:
+                try:
+                    if hasattr(target, "reset_collection"):
+                        target.reset_collection()
+                    elif hasattr(target, "delete_collection"):
+                        target.delete_collection()
                 except Exception as exc:
                     logger.error("Failed to reset vectorstore collection: %s", exc)
                     try:
-                        if hasattr(self._vectorstore, "delete_collection"):
-                            self._vectorstore.delete_collection()
+                        if hasattr(target, "delete_collection"):
+                            target.delete_collection()
                     except Exception as fallback_exc:
                         logger.error(
                             "Fallback delete_collection also failed: %s", fallback_exc

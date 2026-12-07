@@ -21,6 +21,7 @@ from models import (
 from ui import helpers
 from ui.helpers import (
     check_ollama_health,
+    clear_report_widget_keys,
     decode_uploaded_text,
     export_assets_to_csv,
     export_assets_to_json,
@@ -526,3 +527,18 @@ class TestWorkspaceDirectoryLayout:
         ) == "Policy A content"
         assert (rag_dir / "guide.md").read_text(encoding="utf-8") == "Markdown guide"
         assert (rag_dir / "notes.txt").read_text(encoding="utf-8") == "Plain name"
+
+    def test_clear_report_widget_keys(self):
+        fake_state = {
+            "l_t1": 3,
+            "i_t1": 4,
+            "l_t2": 1,
+            "current_chat": "Chat_1",
+            "workspace_id": "smart_hospital",
+        }
+        clear_report_widget_keys(fake_state)
+        assert "l_t1" not in fake_state
+        assert "i_t1" not in fake_state
+        assert "l_t2" not in fake_state
+        assert fake_state["current_chat"] == "Chat_1"
+        assert fake_state["workspace_id"] == "smart_hospital"

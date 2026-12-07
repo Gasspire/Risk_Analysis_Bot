@@ -110,7 +110,7 @@ class LLMChainFactory:
         tmpl = ChatPromptTemplate.from_messages(
             [
                 ("system", prompt.INTENT_SYSTEM_PROMPT),
-                ("human", "{input}"),
+                ("human", prompt.HUMAN_PROMPT_USER_INPUT),
             ]
         ).partial(intent_examples=prompt.INTENT_EXAMPLES)
         return tmpl | llm.with_structured_output(models.IntentOutput)

@@ -26,6 +26,12 @@ def handle_asset_extract(
         return f"An error occurred during asset extraction: {exc}", state
 
     if res.candidate_terms_count == 0:
+        if getattr(res, "failed_chunks", 0) > 0:
+            return (
+                f"Asset extraction failed: all {res.failed_chunks} document chunk(s) "
+                f"encountered LLM errors ({getattr(res, 'last_error', 'unknown error')}).",
+                state,
+            )
         return (
             "No system documents or general context found to extract assets from. "
             "Please add system description files in `system_documents/` or fill in the General Context.",

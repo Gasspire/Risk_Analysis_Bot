@@ -5,6 +5,7 @@ from core.llm_chains import LLMChainFactory
 from core.rag_engine import RAGEngine
 from llm_handler.handlers.common import format_recent_history
 from models import SessionStateData
+import prompt
 
 logger = logging.getLogger(__name__)
 
@@ -27,11 +28,12 @@ def handle_rag_info(
     )
 
     try:
+        sanitize = getattr(prompt, "sanitize_xml_content", lambda txt, **kw: txt)
         response = chain.invoke(
             {
-                "general_context": state.general_context or "None provided.",
-                "rag_context": rag_context,
-                "user_input": effective_input,
+                "general_context": sanitize(state.general_context or "None provided."),
+                "rag_context": sanitize(rag_context),
+                "user_input": sanitize(effective_input),
             }
         )
         return str(response.content), state

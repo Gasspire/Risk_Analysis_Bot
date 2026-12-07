@@ -599,3 +599,16 @@ def test_evaluate_single_threat_rollback_preserves_valid_reasoning(
     assert out.status == EvaluationStatus.ERROR
     assert out.error_message is not None
     assert "Transient LLM outage" in out.error_message
+
+
+def test_none_structured_output_raises_risk_evaluation_error_and_acronym_matching(
+    mock_rag_engine,
+):
+    analyzer, _, l_chain, _, _ = _make_analyzer(mock_rag_engine)
+    l_chain.invoke.return_value = None
+
+    with pytest.raises(RiskEvaluationError, match="empty structured output"):
+        analyzer.evaluate_likelihood("Threat N", "Asset N", "MFA", "ctx", "", "")
+
+    assert analyzer._measure_matches("Multi-Factor Authentication", "mfa, firewall")
+    assert analyzer._measure_matches("Controllo Integrità", "controllo integrità")

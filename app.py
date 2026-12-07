@@ -14,7 +14,12 @@ from models import SessionStateData
 from storage.chat_repository import ChatRepository
 from storage.session_repository import SessionRepository
 from ui import sidebar, tab_assets, tab_chat, tab_report
-from ui.helpers import get_workspace_paths, sanitize_workspace_id
+from ui.helpers import (
+    clear_report_widget_keys,
+    get_workspace_paths,
+    refresh_conversational_context,
+    sanitize_workspace_id,
+)
 
 if hasattr(config, "configure_logging"):
     config.configure_logging()
@@ -27,7 +32,7 @@ def get_core_services():
     return LLMChainFactory()
 
 
-@st.cache_resource
+@st.cache_resource(max_entries=16, ttl=3600)
 def get_workspace_services(_chain_factory: LLMChainFactory, ws_id: str):
     ws_paths = get_workspace_paths(
         ws_id, getattr(config, "WORKSPACES_DIR", "./workspaces")
@@ -69,6 +74,18 @@ repo = SessionRepository(filepath=ws_paths["session_file"])
 chat_repo = ChatRepository(chats_dir=ws_paths["chats_dir"])
 
 if st.session_state.get("loaded_workspace_id") != workspace_id:
+    clear_report_widget_keys(st.session_state)
+    for _key in (
+        "asset_extraction_mode_selector",
+        "rag_sources_cache",
+        "chat_select_box",
+        "rename_chat_title_input",
+        "new_chat_name_input",
+        "manual_new_asset_input",
+        "manual_new_asset_desc",
+        "ollama_health",
+    ):
+        st.session_state.pop(_key, None)
     st.session_state.state_data = repo.load(config.DEFAULT_CONTEXT)
     st.session_state.loaded_workspace_id = workspace_id
     st.session_state.pop("current_chat", None)
@@ -82,8 +99,12 @@ if not chats:
     chats = [name]
 
 if st.session_state.get("current_chat") not in chats:
+    had_active_chat = st.session_state.get("current_chat") is not None
     st.session_state.current_chat = chats[0]
     state.chat_history = chat_repo.load_chat(st.session_state.current_chat)
+    if had_active_chat:
+        refresh_conversational_context(state)
+        repo.save(state)
 
 st.title("Risk Assessment Copilot")
 sidebar.render_sidebar(state, repo, chat_repo, rag, extractor, chats, workspace_id)
