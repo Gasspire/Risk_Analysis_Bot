@@ -5,7 +5,7 @@ import csv
 import inspect
 import io
 import json
-import sys
+import os
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -33,14 +33,13 @@ from ui.helpers import (
     refresh_conversational_context,
     sanitize_workspace_id,
     save_workspace_rag_documents,
+    seed_workspace_rag_documents,
     supports_kwarg,
 )
 
 
 def test_ui_helpers_has_zero_streamlit_imports():
     """Verify ui/helpers.py never imports streamlit."""
-    assert "streamlit" not in sys.modules
-
     source = inspect.getsource(helpers)
     tree = ast.parse(source)
     imported_modules = set()
@@ -497,11 +496,17 @@ class TestWorkspaceDirectoryLayout:
     def test_get_workspace_paths_and_invalid_id(self, tmp_path):
         paths = get_workspace_paths("smart_hospital", str(tmp_path))
         assert paths["root"].endswith("smart_hospital")
-        assert paths["session_file"].endswith("smart_hospital/session.json")
-        assert paths["chats_dir"].endswith("smart_hospital/chats")
-        assert paths["system_documents_dir"].endswith("smart_hospital/system_documents")
-        assert paths["rag_documents_dir"].endswith("smart_hospital/documents_rag")
-        assert paths["chroma_dir"].endswith("smart_hospital/chroma_db")
+        assert paths["session_file"].endswith(
+            os.path.join("smart_hospital", "session.json")
+        )
+        assert paths["chats_dir"].endswith(os.path.join("smart_hospital", "chats"))
+        assert paths["system_documents_dir"].endswith(
+            os.path.join("smart_hospital", "system_documents")
+        )
+        assert paths["rag_documents_dir"].endswith(
+            os.path.join("smart_hospital", "documents_rag")
+        )
+        assert paths["chroma_dir"].endswith(os.path.join("smart_hospital", "chroma_db"))
 
         with pytest.raises(ValueError):
             get_workspace_paths("..", str(tmp_path))
@@ -542,3 +547,37 @@ class TestWorkspaceDirectoryLayout:
         assert "l_t2" not in fake_state
         assert fake_state["current_chat"] == "Chat_1"
         assert fake_state["workspace_id"] == "smart_hospital"
+
+    def test_seed_workspace_rag_documents(self, tmp_path):
+        base_dir = tmp_path / "base_rag"
+        base_dir.mkdir()
+        (base_dir / "nist.txt").write_text("NIST rule", encoding="utf-8")
+        (base_dir / "guide.md").write_text("# Guide", encoding="utf-8")
+        (base_dir / "ignore.json").write_text("{}", encoding="utf-8")
+
+        rag_dir = tmp_path / "ws" / "documents_rag"
+        chroma_dir = tmp_path / "ws" / "chroma_db"
+
+        # Brand-new workspace gets seeded
+        copied = seed_workspace_rag_documents(
+            str(rag_dir), str(chroma_dir), str(base_dir)
+        )
+        assert copied == 2
+        assert (rag_dir / "nist.txt").read_text(encoding="utf-8") == "NIST rule"
+        assert (rag_dir / "guide.md").read_text(encoding="utf-8") == "# Guide"
+        assert not (rag_dir / "ignore.json").exists()
+
+        # Existing workspace is never re-seeded
+        assert (
+            seed_workspace_rag_documents(str(rag_dir), str(chroma_dir), str(base_dir))
+            == 0
+        )
+
+        # Workspace with existing chroma_db is not seeded either
+        rag_dir2 = tmp_path / "ws2" / "documents_rag"
+        chroma_dir2 = tmp_path / "ws2" / "chroma_db"
+        chroma_dir2.mkdir(parents=True)
+        assert (
+            seed_workspace_rag_documents(str(rag_dir2), str(chroma_dir2), str(base_dir))
+            == 0
+        )

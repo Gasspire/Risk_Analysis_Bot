@@ -1,21 +1,24 @@
 """Sidebar component: system status, workspace info, chat sessions, and assessment setup."""
 
 import logging
-from typing import Any, List, Optional
+from typing import List, Optional
 
 import streamlit as st
 
-import config
 from config import BASE_URL, EMBEDDING_MODEL, MODEL_NAME
 from models import SessionStateData
+from protocols import (
+    ChatStoreProtocol,
+    KnowledgeBaseProtocol,
+    SessionStoreProtocol,
+    SystemDocumentStoreProtocol,
+)
 from ui.helpers import (
     check_ollama_health,
     clear_report_widget_keys,
     decode_uploaded_text,
-    get_workspace_paths,
     parse_and_validate_threats_json,
     refresh_conversational_context,
-    save_workspace_rag_documents,
 )
 
 logger = logging.getLogger(__name__)
@@ -53,8 +56,8 @@ def _render_workspace_info(workspace_id: Optional[str]) -> None:
 
 def _render_chat_sessions(
     state: SessionStateData,
-    repository: Any,
-    chat_repository: Any,
+    repository: SessionStoreProtocol,
+    chat_repository: ChatStoreProtocol,
     available_chats: List[str],
 ) -> None:
     """Render chat session selector, rename, create, and delete controls."""
@@ -141,7 +144,9 @@ def _render_chat_sessions(
             st.rerun()
 
 
-def _render_threats_importer(state: SessionStateData, repository: Any) -> None:
+def _render_threats_importer(
+    state: SessionStateData, repository: SessionStoreProtocol
+) -> None:
     """Render JSON threats upload and validated import with feedback persistence."""
     feedback = st.session_state.pop("threats_import_feedback", None)
     if feedback:
@@ -186,7 +191,9 @@ def _render_threats_importer(state: SessionStateData, repository: Any) -> None:
             )
 
 
-def _render_system_documents_manager(asset_extractor: Any) -> None:
+def _render_system_documents_manager(
+    asset_extractor: SystemDocumentStoreProtocol,
+) -> None:
     """Render upload and deletion controls for system_documents."""
     uploaded_sys_docs = st.file_uploader(
         "Carica documenti di sistema per Estrazione Asset",
@@ -214,13 +221,6 @@ def _render_system_documents_manager(asset_extractor: Any) -> None:
     if not existing_sys_docs:
         return
 
-    can_delete = hasattr(asset_extractor, "delete_document")
-    if not can_delete:
-        st.caption(
-            f"Documenti sistema attivi ({len(existing_sys_docs)}): {', '.join(existing_sys_docs)}"
-        )
-        return
-
     with st.expander(f"Documenti sistema attivi ({len(existing_sys_docs)})"):
         for idx, doc_name in enumerate(existing_sys_docs):
             doc_col1, doc_col2 = st.columns([8, 2])
@@ -239,12 +239,105 @@ def _render_system_documents_manager(asset_extractor: Any) -> None:
                         st.error(f"Impossibile eliminare '{doc_name}'.")
 
 
+def _render_rag_manager(rag_engine: KnowledgeBaseProtocol) -> None:
+    """Render RAG document uploader and active knowledge base sources."""
+    uploaded_rag = st.file_uploader(
+        "Carica documenti (Policy/Standard) per RAG",
+        accept_multiple_files=True,
+        type=["txt", "md"],
+    )
+    if st.button("Aggiorna Contesto RAG"):
+        if uploaded_rag:
+            with st.spinner("Indicizzazione..."):
+                text_sources = [
+                    {
+                        "content": decode_uploaded_text(f.read()),
+                        "source_name": f.name,
+                    }
+                    for f in uploaded_rag
+                ]
+                added = rag_engine.add_and_persist_documents(text_sources)
+                if added > 0:
+                    st.success(f"Aggiunti {added} segmenti al RAG del workspace.")
+                else:
+                    st.warning("Nessun documento processato.")
+        else:
+            st.warning("Seleziona almeno un documento prima di aggiornare il RAG.")
+
+    rag_sources = rag_engine.list_sources()
+    if rag_sources:
+        with st.expander(f"Fonti RAG attive ({len(rag_sources)})"):
+            for src_name in rag_sources:
+                st.caption(src_name)
+
+
+def _render_assessment_setup(
+    state: SessionStateData,
+    repository: SessionStoreProtocol,
+    rag_engine: KnowledgeBaseProtocol,
+    asset_extractor: SystemDocumentStoreProtocol,
+) -> None:
+    """Render general context, threat JSON importer, RAG documents, and system documents."""
+    st.header("Configurazione Assessment")
+    st.subheader("1. Setup Iniziale")
+
+    new_context = st.text_area(
+        "Contesto Generale:", value=state.general_context, height=150
+    )
+    if new_context != state.general_context:
+        state.general_context = new_context
+        repository.save(state)
+
+    _render_threats_importer(state, repository)
+    _render_rag_manager(rag_engine)
+    _render_system_documents_manager(asset_extractor)
+
+
+def _render_evaluation_rules(
+    state: SessionStateData, repository: SessionStoreProtocol
+) -> None:
+    """Render custom Likelihood and Impact evaluation rules."""
+    st.subheader("2. Regole di Valutazione")
+    new_rules_l = st.text_area(
+        "Regole Likelihood:", value=state.custom_rules_likelihood, height=100
+    )
+    if new_rules_l != state.custom_rules_likelihood:
+        state.custom_rules_likelihood = new_rules_l
+        repository.save(state)
+
+    new_rules_i = st.text_area(
+        "Regole Impact:", value=state.custom_rules_impact, height=100
+    )
+    if new_rules_i != state.custom_rules_impact:
+        state.custom_rules_impact = new_rules_i
+        repository.save(state)
+
+
+def _render_llm_parameters(
+    state: SessionStateData, repository: SessionStoreProtocol
+) -> None:
+    """Render LLM iteration count configuration."""
+    st.subheader("3. Parametri Calcolo LLM")
+    new_iters = int(
+        st.number_input(
+            "Numero Iterazioni per Minaccia (Moda/Sintesi):",
+            min_value=1,
+            max_value=10,
+            value=int(state.num_iterations),
+            help="Se >1 calcola la moda statistica dei punteggi.",
+        )
+    )
+    if new_iters != state.num_iterations:
+        state.num_iterations = new_iters
+        repository.save(state)
+
+
 def render_sidebar(
     state: SessionStateData,
-    repository: Any,
-    chat_repository: Any,
-    rag_engine: Any,
-    asset_extractor: Any,
+    repository: SessionStoreProtocol,
+    chat_repository: ChatStoreProtocol,
+    rag_engine: KnowledgeBaseProtocol,
+    asset_extractor: SystemDocumentStoreProtocol,
     available_chats: List[str],
     workspace_id: Optional[str] = None,
 ) -> None:
@@ -257,83 +350,10 @@ def render_sidebar(
         _render_chat_sessions(state, repository, chat_repository, available_chats)
 
         st.divider()
-        st.header("Configurazione Assessment")
-        st.subheader("1. Setup Iniziale")
-
-        new_context = st.text_area(
-            "Contesto Generale:", value=state.general_context, height=150
-        )
-        if new_context != state.general_context:
-            state.general_context = new_context
-            repository.save(state)
-
-        _render_threats_importer(state, repository)
-
-        uploaded_rag = st.file_uploader(
-            "Carica documenti (Policy/Standard) per RAG",
-            accept_multiple_files=True,
-            type=["txt", "md"],
-        )
-        if st.button("Aggiorna Contesto RAG"):
-            if uploaded_rag:
-                with st.spinner("Indicizzazione..."):
-                    text_sources = [
-                        {
-                            "content": decode_uploaded_text(f.read()),
-                            "source_name": f.name,
-                        }
-                        for f in uploaded_rag
-                    ]
-                    added = rag_engine.add_documents_from_texts(text_sources)
-                    if workspace_id:
-                        rag_docs_dir = get_workspace_paths(
-                            workspace_id,
-                            getattr(config, "WORKSPACES_DIR", "./workspaces"),
-                        )["rag_documents_dir"]
-                        save_workspace_rag_documents(rag_docs_dir, text_sources)
-                    if added > 0:
-                        st.success(f"Aggiunti {added} segmenti al RAG del workspace.")
-                    else:
-                        st.warning("Nessun documento processato.")
-            else:
-                st.warning("Seleziona almeno un documento prima di aggiornare il RAG.")
-
-        if hasattr(rag_engine, "list_sources"):
-            rag_sources = rag_engine.list_sources()
-            if rag_sources:
-                with st.expander(f"Fonti RAG attive ({len(rag_sources)})"):
-                    for src_name in rag_sources:
-                        st.caption(src_name)
-
-        _render_system_documents_manager(asset_extractor)
+        _render_assessment_setup(state, repository, rag_engine, asset_extractor)
 
         st.divider()
-        st.subheader("2. Regole di Valutazione")
-        new_rules_l = st.text_area(
-            "Regole Likelihood:", value=state.custom_rules_likelihood, height=100
-        )
-        if new_rules_l != state.custom_rules_likelihood:
-            state.custom_rules_likelihood = new_rules_l
-            repository.save(state)
-
-        new_rules_i = st.text_area(
-            "Regole Impact:", value=state.custom_rules_impact, height=100
-        )
-        if new_rules_i != state.custom_rules_impact:
-            state.custom_rules_impact = new_rules_i
-            repository.save(state)
+        _render_evaluation_rules(state, repository)
 
         st.divider()
-        st.subheader("3. Parametri Calcolo LLM")
-        new_iters = int(
-            st.number_input(
-                "Numero Iterazioni per Minaccia (Moda/Sintesi):",
-                min_value=1,
-                max_value=10,
-                value=int(state.num_iterations),
-                help="Se >1 calcola la moda statistica dei punteggi.",
-            )
-        )
-        if new_iters != state.num_iterations:
-            state.num_iterations = new_iters
-            repository.save(state)
+        _render_llm_parameters(state, repository)
