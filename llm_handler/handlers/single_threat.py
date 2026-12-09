@@ -51,11 +51,15 @@ def _normalize_phrase(user_input: str) -> str:
     return user_input.strip().lstrip("/").rstrip(".,;:!?").strip().lower()
 
 
-def _is_explicit_no_measures(user_input: str) -> bool:
+def _is_explicit_no_measures(
+    user_input: str,
+) -> bool:  # Funziona anche se non è in _no_measures_phrases
     return _normalize_phrase(user_input) in _NO_MEASURES_PHRASES
 
 
-def _is_confirm_command(user_input: str) -> bool:
+def _is_confirm_command(
+    user_input: str,
+) -> bool:  # Funziona solo con le parole precise in confirm_phrases
     return _normalize_phrase(user_input) in _CONFIRM_PHRASES
 
 

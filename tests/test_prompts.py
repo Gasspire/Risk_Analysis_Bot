@@ -86,7 +86,7 @@ PROMPT_CHAIN_CONTRACTS = [
         "{input}",
         {"intent_examples": prompt.INTENT_EXAMPLES},
         {"input"},
-        {"input": "Rivaluta solo le minacce con impatto >= 4"},
+        {"input": "Re-evaluate only threats with impact >= 4"},
     ),
     (
         "rag_info",
@@ -444,7 +444,7 @@ def test_intent_and_contextual_asset_examples_schema_validity() -> None:
         assert key in prompt.INTENT_SYSTEM_PROMPT
 
     assert "risk_factor >= 12" in prompt.INTENT_EXAMPLES
-    assert re.search(r"Rivaluta solo.*impatto >= 4", prompt.INTENT_EXAMPLES)
+    assert re.search(r"Re-evaluate only.*impact >= 4", prompt.INTENT_EXAMPLES)
 
     # Validate top-level IntentOutput objects from INTENT_EXAMPLES
     intent_blocks = re.findall(

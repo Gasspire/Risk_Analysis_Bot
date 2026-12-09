@@ -1,13 +1,12 @@
-"""Unit tests for centralized configuration, environment aliases, KB resolution, and logging."""
+"""Unit tests for centralized configuration, environment aliases, and logging."""
 
 import logging
-from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
 import config
-from config import Settings, _resolve_kb_dir, configure_logging, get_settings
+from config import Settings, configure_logging, get_settings
 
 _ALL_CONFIG_ENV_KEYS: tuple[str, ...] = (
     "OLLAMA_BASE_URL",
@@ -23,6 +22,7 @@ _ALL_CONFIG_ENV_KEYS: tuple[str, ...] = (
     "LLM_REQUEST_TIMEOUT",
     "LLM_PARALLEL_ENABLED",
     "LLM_MAX_WORKERS",
+    "BASE_RAG_DIR",
     "CORE_KB_DIR",
     "ASSET_DOCS_DIR",
     "CHROMA_PERSIST_DIR",
@@ -56,7 +56,7 @@ def test_settings_safe_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cfg.llm_request_timeout == 120.0
     assert cfg.llm_parallel_enabled is False
     assert cfg.llm_max_workers == 2
-    assert cfg.core_kb_dir == "./documents_rag"
+    assert cfg.core_kb_dir == "./base_rag_documents"
     assert cfg.asset_docs_dir == "./system_documents"
     assert cfg.chroma_persist_dir == "./chroma_db"
     assert cfg.session_file == "session_backup.json"
@@ -79,6 +79,7 @@ def test_settings_env_overrides_modern_names(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setenv("LLM_REQUEST_TIMEOUT", "240.5")
     monkeypatch.setenv("LLM_PARALLEL_ENABLED", "true")
     monkeypatch.setenv("LLM_MAX_WORKERS", "4")
+    monkeypatch.setenv("BASE_RAG_DIR", "./shared_base_docs")
     monkeypatch.setenv("RAG_SCORE_THRESHOLD", "0.55")
     monkeypatch.setenv("LOG_LEVEL", "DEBUG")
 
@@ -92,6 +93,7 @@ def test_settings_env_overrides_modern_names(monkeypatch: pytest.MonkeyPatch) ->
     assert cfg.llm_request_timeout == 240.5
     assert cfg.llm_parallel_enabled is True
     assert cfg.llm_max_workers == 4
+    assert cfg.core_kb_dir == "./shared_base_docs"
     assert cfg.rag_score_threshold == 0.55
     assert cfg.log_level == "DEBUG"
 
@@ -104,6 +106,7 @@ def test_settings_env_overrides_legacy_aliases(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setenv("OLLAMA_EMBEDDING_MODEL", "all-minilm")
     monkeypatch.setenv("TEMPERATURE", "0.3")
     monkeypatch.setenv("NUM_CTX", "4096")
+    monkeypatch.setenv("CORE_KB_DIR", "./legacy_kb")
 
     cfg = Settings(_env_file=None)
 
@@ -112,6 +115,7 @@ def test_settings_env_overrides_legacy_aliases(monkeypatch: pytest.MonkeyPatch) 
     assert cfg.embedding_model == "all-minilm"
     assert cfg.temperature == 0.3
     assert cfg.llm_num_ctx == 4096
+    assert cfg.core_kb_dir == "./legacy_kb"
 
 
 @pytest.mark.parametrize(
@@ -137,51 +141,6 @@ def test_settings_validation_errors(
 
     with pytest.raises(ValidationError):
         Settings(_env_file=None, **invalid_kwargs)  # type: ignore[arg-type]
-
-
-def test_resolve_kb_dir_fallback_to_knowledge_base(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Fallback to ./knowledge_base when ./documents_rag is missing and ./knowledge_base exists."""
-    _clear_config_env(monkeypatch)
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "knowledge_base").mkdir()
-
-    assert _resolve_kb_dir("./documents_rag") == "./knowledge_base"
-    cfg = Settings(_env_file=None)
-    assert cfg.core_kb_dir == "./knowledge_base"
-
-
-def test_resolve_kb_dir_fallback_to_documents_rag(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Fallback to ./documents_rag when ./knowledge_base is missing and ./documents_rag exists."""
-    _clear_config_env(monkeypatch)
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "documents_rag").mkdir()
-
-    assert _resolve_kb_dir("./knowledge_base") == "./documents_rag"
-    monkeypatch.setenv("CORE_KB_DIR", "./knowledge_base")
-    cfg = Settings(_env_file=None)
-    assert cfg.core_kb_dir == "./documents_rag"
-
-
-def test_resolve_kb_dir_preserves_existing_or_custom_paths(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Preserve configured directory when it exists or when no fallback target exists."""
-    monkeypatch.chdir(tmp_path)
-
-    # Neither directory exists -> keep configured path
-    assert _resolve_kb_dir("./documents_rag") == "./documents_rag"
-    assert _resolve_kb_dir("./custom_kb") == "./custom_kb"
-    assert _resolve_kb_dir("") == ""
-
-    # Both exist -> keep explicitly configured path
-    (tmp_path / "documents_rag").mkdir()
-    (tmp_path / "knowledge_base").mkdir()
-    assert _resolve_kb_dir("./knowledge_base") == "./knowledge_base"
-    assert _resolve_kb_dir("./documents_rag") == "./documents_rag"
 
 
 def test_configure_logging_and_module_exports(monkeypatch: pytest.MonkeyPatch) -> None:

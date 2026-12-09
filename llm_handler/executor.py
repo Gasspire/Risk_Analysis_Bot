@@ -40,7 +40,9 @@ CANCEL_PHRASES = {
 }
 
 
-def is_cancel_command(user_input: str) -> bool:
+def is_cancel_command(
+    user_input: str,
+) -> bool:  # Funziona solo con le frasi pre impostate in CANCEL_PHRASES
     """Restituisce True se il messaggio corrisponde a un comando di annullamento/uscita."""
     normalized = user_input.strip().lstrip("/").rstrip(".,;:!?").strip().lower()
     return normalized in CANCEL_PHRASES
