@@ -453,8 +453,7 @@ def test_get_vectorstore_loads_core_kb_when_collection_count_is_zero(
     mock_vs.add_documents.assert_called_once()
     added_docs = mock_vs.add_documents.call_args.kwargs["documents"]
     assert len(added_docs) == 1
-    assert added_docs[0].metadata["scope"] == "core"
-    assert added_docs[0].metadata["workspace_id"] == "__core__"
+    assert added_docs[0].metadata["source"] == "core_rule.txt"
 
 
 @patch("core.rag_engine.Chroma")
@@ -481,13 +480,12 @@ def test_get_vectorstore_resilient_fallback_on_cp1252_and_corrupt_files(
     contents = " ".join(doc.page_content for doc in added_docs)
     assert "Regola €uro" in contents
     assert "Valid Markdown" in contents
-    assert all(doc.metadata["scope"] == "core" for doc in added_docs)
-    assert all(doc.metadata["workspace_id"] == "__core__" for doc in added_docs)
+    assert all("source" in doc.metadata for doc in added_docs)
 
 
 @patch("core.rag_engine.Chroma")
 @patch("core.rag_engine.OllamaEmbeddings")
-def test_workspace_isolation_ids_metadata_filters_and_stale_cleanup(
+def test_stale_chunk_cleanup_retrieve_threshold_and_list_sources(
     mock_emb, mock_chroma, tmp_path
 ):
     mock_vs = MagicMock()
@@ -499,52 +497,25 @@ def test_workspace_isolation_ids_metadata_filters_and_stale_cleanup(
         score_threshold=0.5,
     )
 
-    # 1. Distinct IDs and metadata across workspaces for the same filename & content
-    count_ws1 = engine.add_documents_from_texts(
-        [{"content": "Shared policy text.", "source_name": "policy.txt"}],
-        workspace_id="ws-1",
+    # 1. Re-uploading the same file deletes stale chunks before inserting
+    engine.add_documents_from_texts(
+        [{"content": "Shared policy text.", "source_name": "policy.txt"}]
     )
-    assert count_ws1 == 1
-    ws1_call = mock_vs.add_documents.call_args.kwargs
-    ws1_ids = ws1_call["ids"]
-    ws1_docs = ws1_call["documents"]
-    assert ws1_docs[0].metadata["scope"] == "workspace"
-    assert ws1_docs[0].metadata["workspace_id"] == "ws-1"
-
-    count_ws2 = engine.add_documents_from_texts(
-        [{"content": "Shared policy text.", "source_name": "policy.txt"}],
-        workspace_id="ws-2",
-    )
-    assert count_ws2 == 1
-    ws2_call = mock_vs.add_documents.call_args.kwargs
-    ws2_ids = ws2_call["ids"]
-    ws2_docs = ws2_call["documents"]
-    assert ws2_docs[0].metadata["scope"] == "workspace"
-    assert ws2_docs[0].metadata["workspace_id"] == "ws-2"
-    assert ws1_ids != ws2_ids
-
-    # 2. Re-uploading the same file in ws-1 deletes stale chunks before inserting
     mock_vs.delete.reset_mock()
     engine.add_documents_from_texts(
-        [{"content": "Updated policy text.", "source_name": "policy.txt"}],
-        workspace_id="ws-1",
+        [{"content": "Updated policy text.", "source_name": "policy.txt"}]
     )
-    mock_vs.delete.assert_called_once_with(
-        where={"$and": [{"source": "policy.txt"}, {"workspace_id": "ws-1"}]}
-    )
+    mock_vs.delete.assert_called_once_with(where={"source": "policy.txt"})
 
-    # 3. retrieve_context passes workspace filter to similarity_search_with_relevance_scores
-    expected_filter = {"$or": [{"workspace_id": "__core__"}, {"workspace_id": "ws-1"}]}
+    # 2. retrieve_context uses similarity_search_with_relevance_scores when threshold is set
     mock_vs.similarity_search_with_relevance_scores.return_value = [
         (Document(page_content="WS1 chunk", metadata={"source": "policy.txt"}), 0.9)
     ]
-    res = engine.retrieve_context("policy", k=2, workspace_id="ws-1")
+    res = engine.retrieve_context("policy", k=2)
     assert res == "[Source: policy.txt]\nWS1 chunk"
-    mock_vs.similarity_search_with_relevance_scores.assert_called_with(
-        "policy", k=2, filter=expected_filter
-    )
+    mock_vs.similarity_search_with_relevance_scores.assert_called_with("policy", k=2)
 
-    # 4. retrieve_context passes workspace filter to as_retriever when threshold is None
+    # 3. retrieve_context falls back to as_retriever when threshold is None
     mock_retriever = MagicMock()
     mock_retriever.invoke.return_value = [
         Document(page_content="Retriever chunk", metadata={"source": "policy.txt"})
@@ -555,34 +526,18 @@ def test_workspace_isolation_ids_metadata_filters_and_stale_cleanup(
         core_kb_dir=str(tmp_path / "missing_kb"),
         score_threshold=None,
     )
-    res2 = engine_no_thresh.retrieve_context("policy", k=4, workspace_id="ws-1")
+    res2 = engine_no_thresh.retrieve_context("policy", k=4)
     assert res2 == "[Source: policy.txt]\nRetriever chunk"
-    mock_vs.as_retriever.assert_called_with(
-        search_kwargs={"k": 4, "filter": expected_filter}
-    )
+    mock_vs.as_retriever.assert_called_with(search_kwargs={"k": 4})
 
-    # 5. list_sources passes workspace filter and falls back cleanly on TypeError
+    # 4. list_sources returns deduplicated sorted basenames
     mock_vs.get.reset_mock()
     mock_vs.get.return_value = {
         "metadatas": [
-            {"source": "core.txt", "workspace_id": "__core__"},
-            {"source": "ws1.txt", "workspace_id": "ws-1"},
+            {"source": "/docs/core.txt"},
+            {"source": "ws1.txt"},
+            {"source": "ws1.txt"},
         ]
     }
-    assert engine.list_sources(workspace_id="ws-1") == ["core.txt", "ws1.txt"]
-    mock_vs.get.assert_called_once_with(where=expected_filter, include=["metadatas"])
-
-    # TypeError fallback in list_sources filters in Python
-    def legacy_get(*args, **kwargs):
-        if "where" in kwargs:
-            raise TypeError("unexpected keyword argument 'where'")
-        return {
-            "metadatas": [
-                {"source": "core.txt", "workspace_id": "__core__"},
-                {"source": "ws1.txt", "workspace_id": "ws-1"},
-                {"source": "ws2.txt", "workspace_id": "ws-2"},
-            ]
-        }
-
-    mock_vs.get.side_effect = legacy_get
-    assert engine.list_sources(workspace_id="ws-1") == ["core.txt", "ws1.txt"]
+    assert engine.list_sources() == ["core.txt", "ws1.txt"]
+    mock_vs.get.assert_called_once_with(include=["metadatas"])

@@ -4,33 +4,30 @@ import re
 import statistics as stat
 from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
-from tenacity import Retrying, stop_after_attempt, wait_exponential, wait_none
-
 import config
-import models
-from models import (
+from core.llm_utils import invoke_with_retry
+from core.schemas import (
     ImpactOutput,
     LikelihoodOutput,
     SynthesisOutput,
-    ThreatRecord,
     TypeOfMeasures,
 )
+from models import DEFAULT_PENDING_REASONING, EvaluationStatus, ThreatRecord
 import prompt
-from core.llm_chains import LLMChainFactory
-from core.rag_engine import RAGEngine
+from protocols import KnowledgeBaseProtocol, LLMChainFactoryProtocol
 
 logger = logging.getLogger(__name__)
 
 
 class RiskEvaluationError(RuntimeError):
-    """Sollevata quando la valutazione LLM di Likelihood o Impact fallisce dopo i retry."""
+    """Raised when LLM evaluation of Likelihood or Impact fails after retries."""
 
 
 class RiskAnalyzer:
     def __init__(
         self,
-        chain_factory: LLMChainFactory,
-        rag_engine: RAGEngine,
+        chain_factory: LLMChainFactoryProtocol,
+        rag_engine: KnowledgeBaseProtocol,
         max_retries: int = 2,
         retry_wait_seconds: float = 0.5,
         parallel_enabled: Optional[bool] = None,
@@ -59,26 +56,12 @@ class RiskAnalyzer:
 
     def _invoke_with_retry(self, chain: Any, payload: Dict[str, Any]) -> Any:
         """Invoca una catena LLM con retry automatico su errori transitori."""
-        wait_strategy = (
-            wait_exponential(
-                multiplier=self.retry_wait_seconds,
-                min=self.retry_wait_seconds,
-                max=max(self.retry_wait_seconds * 4, 0.1),
-            )
-            if self.retry_wait_seconds > 0
-            else wait_none()
+        return invoke_with_retry(
+            chain=chain,
+            payload=payload,
+            max_retries=self.max_retries,
+            retry_wait_seconds=self.retry_wait_seconds,
         )
-        retrying = Retrying(
-            stop=stop_after_attempt(max(1, self.max_retries)),
-            wait=wait_strategy,
-            reraise=True,
-        )
-        for attempt in retrying:
-            with attempt:
-                res = chain.invoke(payload)
-                if res is None:
-                    raise ValueError("LLM returned empty structured output (None).")
-                return res
 
     @staticmethod
     def _select_conservative_mode(scores: List[int]) -> int:
@@ -135,24 +118,23 @@ class RiskAnalyzer:
     def classify_security_measures(
         self, threat: str, assets: str, measures: str
     ) -> Tuple[str, str]:
-        """Classifica le misure di sicurezza in preventive e mitigative."""
-        if measures.strip().lower() in ("", "none", "n/d", "n/a", "nessuna"):
+        """Classify security measures into preventive and mitigative."""
+        if measures.strip().lower() in ("", "none", "n/d", "n/a"):
             return "None", "None"
 
         query_class = f"Security Measures: {measures} | Threat: {threat}"
         rag_context = self.rag_engine.retrieve_context(query_class)
 
-        sanitize = getattr(prompt, "sanitize_xml_content", lambda txt, **kw: txt)
         try:
             res_class = cast(
                 TypeOfMeasures,
                 self._invoke_with_retry(
                     self.classification_chain,
                     {
-                        "rag_context": sanitize(rag_context),
-                        "threat": sanitize(threat),
-                        "affected_assets": sanitize(assets),
-                        "security_measures": sanitize(measures),
+                        "rag_context": prompt.sanitize_xml_content(rag_context),
+                        "threat": prompt.sanitize_xml_content(threat),
+                        "affected_assets": prompt.sanitize_xml_content(assets),
+                        "security_measures": prompt.sanitize_xml_content(measures),
                     },
                 ),
             )
@@ -165,7 +147,7 @@ class RiskAnalyzer:
             ]
             if not valid_measures:
                 logger.warning(
-                    "Nessuna misura valida estratta per '%s' nonostante input valorizzato; fallback conservativo.",
+                    "No valid measures extracted for '%s' despite non-empty input; using conservative fallback.",
                     threat,
                 )
                 return measures, measures
@@ -178,7 +160,7 @@ class RiskAnalyzer:
             return preventive_str, mitigative_str
         except Exception as e:
             logger.warning(
-                "Errore nella classificazione delle misure per '%s': %s", threat, e
+                "Error classifying security measures for '%s': %s", threat, e
             )
             return measures, measures
 
@@ -191,17 +173,18 @@ class RiskAnalyzer:
         rules_l: str,
         general_context: str,
     ) -> LikelihoodOutput:
-        sanitize = getattr(prompt, "sanitize_xml_content", lambda txt, **kw: txt)
         try:
             res = self._invoke_with_retry(
                 self.likelihood_chain,
                 {
-                    "general_context": sanitize(general_context),
-                    "rag_context": sanitize(rag_context),
-                    "threat": sanitize(threat),
-                    "affected_assets": sanitize(assets),
-                    "security_measures": sanitize(preventive_measures),
-                    "analyst_custom_rules": sanitize(rules_l),
+                    "general_context": prompt.sanitize_xml_content(general_context),
+                    "rag_context": prompt.sanitize_xml_content(rag_context),
+                    "threat": prompt.sanitize_xml_content(threat),
+                    "affected_assets": prompt.sanitize_xml_content(assets),
+                    "security_measures": prompt.sanitize_xml_content(
+                        preventive_measures
+                    ),
+                    "analyst_custom_rules": prompt.sanitize_xml_content(rules_l),
                 },
             )
             if not isinstance(res, LikelihoodOutput):
@@ -210,7 +193,7 @@ class RiskAnalyzer:
                 )
             return res
         except Exception as e:
-            logger.error("Errore calcolo Likelihood per '%s': %s", threat, e)
+            logger.error("Likelihood evaluation failed for '%s': %s", threat, e)
             raise RiskEvaluationError(
                 f"Failed to evaluate likelihood for '{threat}': {e}"
             ) from e
@@ -224,24 +207,25 @@ class RiskAnalyzer:
         rules_i: str,
         general_context: str,
     ) -> ImpactOutput:
-        sanitize = getattr(prompt, "sanitize_xml_content", lambda txt, **kw: txt)
         try:
             res = self._invoke_with_retry(
                 self.impact_chain,
                 {
-                    "general_context": sanitize(general_context),
-                    "rag_context": sanitize(rag_context),
-                    "threat": sanitize(threat),
-                    "affected_assets": sanitize(assets),
-                    "security_measures": sanitize(mitigative_measures),
-                    "analyst_custom_rules": sanitize(rules_i),
+                    "general_context": prompt.sanitize_xml_content(general_context),
+                    "rag_context": prompt.sanitize_xml_content(rag_context),
+                    "threat": prompt.sanitize_xml_content(threat),
+                    "affected_assets": prompt.sanitize_xml_content(assets),
+                    "security_measures": prompt.sanitize_xml_content(
+                        mitigative_measures
+                    ),
+                    "analyst_custom_rules": prompt.sanitize_xml_content(rules_i),
                 },
             )
             if not isinstance(res, ImpactOutput):
                 raise TypeError(f"Unexpected ImpactOutput type: {type(res).__name__}")
             return res
         except Exception as e:
-            logger.error("Errore calcolo Impact per '%s': %s", threat, e)
+            logger.error("Impact evaluation failed for '%s': %s", threat, e)
             raise RiskEvaluationError(
                 f"Failed to evaluate impact for '{threat}': {e}"
             ) from e
@@ -249,15 +233,16 @@ class RiskAnalyzer:
     def synthesize_reasoning(
         self, threat: str, type_score: str, final_score: int, reasonings: List[str]
     ) -> str:
-        sanitize = getattr(prompt, "sanitize_xml_content", lambda txt, **kw: txt)
-        formatted_reasonings = "\n".join(f"- {sanitize(r)}" for r in reasonings)
+        formatted_reasonings = "\n".join(
+            f"- {prompt.sanitize_xml_content(r)}" for r in reasonings
+        )
         try:
             res = cast(
                 SynthesisOutput,
                 self._invoke_with_retry(
                     self.synthesis_chain,
                     {
-                        "threat": sanitize(threat),
+                        "threat": prompt.sanitize_xml_content(threat),
                         "type": type_score,
                         "final_score": final_score,
                         "reasonings": formatted_reasonings,
@@ -266,8 +251,10 @@ class RiskAnalyzer:
             )
             return res.synthesized_reasoning
         except Exception as e:
-            logger.warning("Errore sintesi reasoning per '%s': %s", threat, e)
-            return reasonings[0] if reasonings else "Errore di calcolo nella sintesi."
+            logger.warning("Reasoning synthesis failed for '%s': %s", threat, e)
+            return (
+                reasonings[0] if reasonings else "Calculation error during synthesis."
+            )
 
     def evaluate_single_threat(
         self,
@@ -281,7 +268,7 @@ class RiskAnalyzer:
         eval_impact: bool = True,
         raise_on_error: bool = False,
     ) -> ThreatRecord:
-        """Valuta una singola minaccia aggiornando e restituendo un oggetto ThreatRecord."""
+        """Evaluate a single threat, updating and returning the ThreatRecord."""
         orig_l, orig_i, orig_rf = record.likelihood, record.impact, record.risk_factor
         orig_l_reasoning = record.likelihood_reasoning
         orig_i_reasoning = record.impact_reasoning
@@ -390,7 +377,7 @@ class RiskAnalyzer:
             if raise_on_error:
                 raise
             logger.error(
-                "Valutazione LLM fallita per '%s' (%s); punteggi originali preservati: %s",
+                "LLM evaluation failed for '%s' (%s); preserving original scores: %s",
                 record.threat,
                 failed_dimension or "unknown",
                 err,
@@ -398,10 +385,13 @@ class RiskAnalyzer:
             record.likelihood = orig_l
             record.impact = orig_i
             record.risk_factor = orig_rf
-            error_reasoning = f"[ERRORE VALUTAZIONE LLM] {err}"
+            error_reasoning = f"[LLM EVALUATION ERROR] {err}"
 
             def _should_replace_reasoning(existing: Optional[str]) -> bool:
-                return not existing or existing.strip() in ("", "Da valutare.")
+                return not existing or existing.strip() in (
+                    "",
+                    DEFAULT_PENDING_REASONING,
+                )
 
             if failed_dimension == "likelihood":
                 if _should_replace_reasoning(orig_l_reasoning):
@@ -419,15 +409,8 @@ class RiskAnalyzer:
                 if eval_impact and _should_replace_reasoning(orig_i_reasoning):
                     record.impact_reasoning = error_reasoning
 
-            if hasattr(record, "status"):
-                eval_status_enum = getattr(models, "EvaluationStatus", None)
-                record.status = (
-                    getattr(eval_status_enum, "ERROR", "ERROR")
-                    if eval_status_enum is not None
-                    else "ERROR"
-                )
-            if hasattr(record, "error_message"):
-                record.error_message = str(err)
+            record.status = EvaluationStatus.ERROR
+            record.error_message = str(err)
             return record
 
         if eval_likelihood:
@@ -448,15 +431,8 @@ class RiskAnalyzer:
         record.preventive_measures = prev_str
         record.mitigative_measures = mit_str
 
-        if hasattr(record, "status"):
-            eval_status_enum = getattr(models, "EvaluationStatus", None)
-            record.status = (
-                getattr(eval_status_enum, "EVALUATED", "EVALUATED")
-                if eval_status_enum is not None
-                else "EVALUATED"
-            )
-        if hasattr(record, "error_message"):
-            record.error_message = None
+        record.status = EvaluationStatus.EVALUATED
+        record.error_message = None
 
         return record
 

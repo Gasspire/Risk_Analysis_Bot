@@ -47,7 +47,7 @@ def test_document_management_and_text_loading(tmp_path):
 def test_get_nlp_missing_model_raises(tmp_path):
     extractor, _, _ = _make_extractor(tmp_path)
     extractor.spacy_model = "nonexistent_spacy_model_xyz"
-    with pytest.raises(RuntimeError, match="non trovato"):
+    with pytest.raises(RuntimeError, match="not found"):
         extractor._get_nlp()
 
 
@@ -276,9 +276,8 @@ def test_delete_document_and_path_security(tmp_path):
 def test_contextual_mode_end_to_end_italian(tmp_path):
     extractor, mock_emb, mock_factory = _make_extractor(tmp_path)
 
-    mock_llm = MagicMock()
-    mock_structured = MagicMock()
-    mock_structured.return_value = AssetDescriptionsOutput(
+    mock_chain = MagicMock()
+    mock_chain.invoke.return_value = AssetDescriptionsOutput(
         assets=[
             ExtractedAssetRecord(
                 name="server PACS",
@@ -298,8 +297,7 @@ def test_contextual_mode_end_to_end_italian(tmp_path):
             ),
         ]
     )
-    mock_llm.with_structured_output.return_value = mock_structured
-    mock_factory.get_llm.return_value = mock_llm
+    mock_factory.get_contextual_asset_extraction_chain.return_value = mock_chain
 
     # 3 nomi unici dopo deduplicazione lessicale: "server PACS", "firewall perimetrale", "Perimetral Firewall"
     # "firewall perimetrale" e "Perimetral Firewall" sono semanticamente duplicati (sim >= 0.86)
@@ -341,10 +339,9 @@ def test_contextual_mode_empty_text_and_llm_error_resilience(tmp_path):
     assert empty_res.extraction_mode == "contextual"
     assert empty_res.final_assets == []
 
-    mock_llm = MagicMock()
-    mock_structured = MagicMock(side_effect=RuntimeError("Ollama timeout"))
-    mock_llm.with_structured_output.return_value = mock_structured
-    mock_factory.get_llm.return_value = mock_llm
+    mock_chain = MagicMock()
+    mock_chain.invoke.side_effect = RuntimeError("Ollama timeout")
+    mock_factory.get_contextual_asset_extraction_chain.return_value = mock_chain
 
     err_res = extractor.extract_assets_pipeline(
         extra_text="Il server PACS gestisce i referti.", mode="contextual"

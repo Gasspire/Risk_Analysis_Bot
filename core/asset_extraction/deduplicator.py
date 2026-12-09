@@ -1,16 +1,17 @@
 import logging
 import re
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, List, Optional, Tuple
 
 import numpy as np
 from sklearn.metrics.pairwise import cosine_similarity
 
-from models import ExtractedAssetRecord
+from models import DEFAULT_UNAVAILABLE_DESCRIPTION, ExtractedAssetRecord
 
 logger = logging.getLogger(__name__)
 
 _PLACEHOLDER_DESCRIPTIONS = {
     "",
+    DEFAULT_UNAVAILABLE_DESCRIPTION.lower(),
     "descrizione non disponibile.",
     "asset identified within the system architecture documentation.",
 }
@@ -26,27 +27,11 @@ _LIGHTWEIGHT_STOPWORDS = {
     "to",
     "for",
     "with",
-    "il",
-    "lo",
-    "la",
-    "i",
-    "gli",
-    "le",
-    "un",
-    "uno",
-    "una",
-    "di",
-    "del",
-    "dello",
-    "della",
-    "dei",
-    "degli",
-    "delle",
 }
 
 
 class AssetDeduplicator:
-    """Deduplicatore lessicale e semantico per nomi e record di asset (con fallback no-spaCy)."""
+    """Lexical and semantic deduplicator for asset names and records (with no-spaCy fallback)."""
 
     def __init__(
         self,
@@ -76,7 +61,7 @@ class AssetDeduplicator:
 
     @classmethod
     def _lightweight_key(cls, cleaned: str) -> str:
-        """Normalizzazione multilingua leggera: lowercase, rimozione punteggiatura e singolarizzazione."""
+        """Lightweight normalization: lowercase, punctuation removal, and simple singularization."""
         normalized = re.sub(r"[^\w\s]", " ", cleaned.lower())
         tokens = [
             cls._singularize_token(tok)
@@ -134,46 +119,18 @@ class AssetDeduplicator:
         if not assets:
             return []
 
-        unique_assets: List[str] = []
-        seen_keys: set[str] = set()
-
+        records: List[ExtractedAssetRecord] = []
         for asset in assets:
             cleaned = self._clean_name(asset)
-            if not cleaned:
-                continue
-            key = self._lexical_key(cleaned, use_spacy=use_spacy)
-            if key not in seen_keys:
-                seen_keys.add(key)
-                unique_assets.append(cleaned)
+            if cleaned:
+                records.append(ExtractedAssetRecord(name=cleaned, description=""))
 
-        if len(unique_assets) < 2:
-            return unique_assets
-
-        try:
-            embeddings = self.compute_embeddings_fn(unique_assets)
-        except Exception as exc:
-            logger.warning(
-                "Errore nel calcolo embedding per deduplica nomi; uso solo deduplica lessicale: %s",
-                exc,
-            )
-            return unique_assets
-        if embeddings.size == 0 or embeddings.shape[0] != len(unique_assets):
-            return unique_assets
-
-        sim_matrix = cosine_similarity(embeddings)
-        final_assets: List[str] = []
-        kept_indices: List[int] = []
-
-        for idx, asset_name in enumerate(unique_assets):
-            if any(
-                sim_matrix[idx, kept_idx] >= semantic_threshold
-                for kept_idx in kept_indices
-            ):
-                continue
-            kept_indices.append(idx)
-            final_assets.append(asset_name)
-
-        return final_assets
+        deduped = self.deduplicate_records(
+            records=records,
+            semantic_threshold=semantic_threshold,
+            use_spacy=use_spacy,
+        )
+        return [rec.name for rec in deduped]
 
     def deduplicate_records(
         self,
@@ -182,8 +139,8 @@ class AssetDeduplicator:
         use_spacy: bool = False,
     ) -> List[ExtractedAssetRecord]:
         """
-        Deduplica record di asset preservando, in caso di duplicato lessicale o semantico,
-        la descrizione più completa e informativa.
+        Deduplicate asset records while preserving, on lexical or semantic duplicates,
+        the most complete and informative description.
         """
         if not records:
             return []
@@ -216,7 +173,7 @@ class AssetDeduplicator:
             embeddings = self.compute_embeddings_fn(names)
         except Exception as exc:
             logger.warning(
-                "Errore nel calcolo embedding per deduplica record; uso solo deduplica lessicale: %s",
+                "Error computing embeddings for record deduplication; falling back to lexical deduplication: %s",
                 exc,
             )
             return lexical_records
@@ -242,3 +199,36 @@ class AssetDeduplicator:
                 final_records.append(rec)
 
         return final_records
+
+
+def merge_asset_records(
+    existing: List[ExtractedAssetRecord],
+    new_items: List[ExtractedAssetRecord],
+) -> Tuple[List[ExtractedAssetRecord], int]:
+    """Merge extracted assets case-insensitively and enrich missing descriptions."""
+    merged: List[ExtractedAssetRecord] = [asset.model_copy() for asset in existing]
+    existing_map: dict[str, ExtractedAssetRecord] = {
+        asset.name.strip().lower(): asset for asset in merged
+    }
+    added_count = 0
+
+    for item in new_items:
+        key = item.name.strip().lower()
+        if not key:
+            continue
+        if key not in existing_map:
+            copied = item.model_copy()
+            merged.append(copied)
+            existing_map[key] = copied
+            added_count += 1
+        else:
+            current_desc = existing_map[key].description.strip()
+            new_desc = item.description.strip()
+            if (
+                current_desc.lower() in _PLACEHOLDER_DESCRIPTIONS
+                and new_desc
+                and new_desc.lower() not in _PLACEHOLDER_DESCRIPTIONS
+            ):
+                existing_map[key].description = new_desc
+
+    return merged, added_count
