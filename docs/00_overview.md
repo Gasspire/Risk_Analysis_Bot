@@ -13,19 +13,20 @@ Il progetto è strutturato in cinque layer principali con separazione netta dell
    - `ui/sidebar.py`, `ui/tab_chat.py`, `ui/tab_report.py`, `ui/tab_assets.py`: componenti grafici Streamlit.
    - `ui/helpers.py`: utility in Python prive di dipendenze Streamlit per effettuare: sanificazione CSV/ID, validazione JSON, export, healthcheck Ollama, risoluzione path di workspace.
 3. **Conversational Orchestration Layer (`llm_handler/`)**:
-   - `llm_handler/executor.py`: orchestratore che ispeziona lo stato di sessione (`SessionStateData` / `BotStateEnum`) per instradare direttamente i flussi multi-turno già attivi oppure eseguire l'*intent routing* in `IDLE`, gestisce l'intercettazione dei comandi di annullamento (`cancel_active_flow`, con rollback su `active_threat_backup` e reset a `IDLE`) e aggiorna `chat_history`.
-   - `llm_handler/handlers/`: handler specializzati per ogni funzionalità prevista dal bot (`single_threat.py`, `batch.py`, `reevaluate.py`, `discuss.py`, `rag_info.py`, `asset_extract.py`) più helper e schemi condivisi (`common.py`, `schemas.py`); le transizioni effettive tra gli stati di `BotStateEnum` sono gestite solo da `single_threat.py` e `discuss.py` perché rappresentano attualmente le uniche funzionalità multi-stato (mentre gli altri handler operano a singolo turno restando in `IDLE`).
-   - `llm_handler/formatting.py`: mappatura deterministica del `risk_factor` su indicatori testuali e visivi.
+   - `llm_handler/executor.py`: orchestratore che interroga `state.active_intent()` per instradare direttamente i flussi multi-turno già attivi oppure eseguire l'*intent routing* in `IDLE`, gestisce l'intercettazione dei comandi di annullamento inglesi (`cancel_active_flow`, con rollback su `active_threat_backup` e reset a `IDLE`), esegue il dispatch tramite registry `Dict[IntentType, IntentHandler]` (assemblato da `build_default_executor(...)`) e aggiorna `chat_history`.
+   - `llm_handler/handlers/`: contratto uniforme `base.py` (`IntentRequest`, `IntentHandler`), handler/adapter specializzati per ogni intento (`single_threat.py`, `batch.py`, `reevaluate.py`, `discuss.py`, `rag_info.py`, `asset_extract.py`), moduli estratti di supporto (`threat_resolver.py`, `change_applier.py`, `threat_filter.py`), helper condivisi (`common.py`) e `schemas.py` (re-export retrocompatibile di `core/schemas.py`); le transizioni effettive tra gli stati di `BotStateEnum` sono gestite da `single_threat.py` e `discuss.py`/`threat_resolver.py`.
+   - `llm_handler/formatting.py`: formattazione Markdown deterministica (`format_threat_state`, `format_single_threat_result`, `format_assessment_summary_list`, `format_candidate_selection_prompt`, `format_final_discussion_summary`) e mappatura del `risk_factor` su indicatori visivi (`get_risk_indicator`).
 4. **Core Domain & AI Layer (`core/`)**:
-   - `core/llm_chains.py`: factory centralizzata `LLMChainFactory` per istanze `ChatOllama` e catene LangChain con structured output con prompt specifici in base al task da compiere.
+   - `core/llm_chains.py` & `core/llm_utils.py`: factory centralizzata `LLMChainFactory` (con builder generico `_build_chain`) per istanze `ChatOllama` e catene LangChain con structured output, più `invoke_with_retry` e `clean_optional_str` condivisi.
+   - `core/schemas.py`: sede canonica dei 12 schemi Pydantic usati per lo structured output LLM (`IntentOutput`, `TypeOfMeasures`, `LikelihoodOutput`, `ImpactOutput`, `SynthesisOutput`, `AssetExtractionOutput`, `AssetDescriptionsOutput`, `StateExtractionSchema`, `ReevaluateExtractionSchema`, `DiscussModifySchema`, ecc.).
    - `core/risk_analyzer.py`: motore di classificazione controlli (Preventive/Mitigative) e valutazione *Likelihood*, *Impact* e *Risk Factor* con supporto multi-run e retry on failure.
-   - `core/rag_engine.py`: motore `RAGEngine` su ChromaDB con indicizzazione incrementale idempotente di documenti `.txt`/`.md` forniti dall'utente e filtro per workspace.
-   - `core/asset_extractor.py` & `core/asset_extraction/`: façade e strategie (`contextual` e `clustering`) per l'identificazione, descrizione e deduplica degli asset proteggibili.
+   - `core/rag_engine.py`: motore `RAGEngine` su ChromaDB con indicizzazione incrementale idempotente e persistenza sicura su disco (`add_and_persist_documents` / `save_source_documents`) di documenti `.txt`/`.md` isolata per workspace.
+   - `core/asset_extractor.py` & `core/asset_extraction/`: façade con registry di strategie (`AssetExtractionStrategy`), strategie (`contextual` e `clustering` scomposta in `noun_extractor.py`, `clusterer.py`, `describer.py`), deduplica/merge (`deduplicator.py`) e store documenti (`document_store.py`).
 5. **Persistence Layer (`storage/`)**:
    - `storage/file_utils.py`: locking per percorso (`RLock`), *path confinement* e scrittura JSON atomica (`os.replace`).
    - `storage/session_repository.py`: persistenza dello stato `SessionStateData` con quarantena automatica dei file corrotti.
    - `storage/chat_repository.py`: gestione CRUD multi-chat con salvataggio atomico.
-6. **Foundation Layer (`config.py`, `models.py`, `prompt.py`)**: impostazioni tipizzate Pydantic (`Settings`), modelli di dominio e schemi LLM, template dei prompt con difesa XML anti-prompt-injection.
+6. **Foundation Layer (`config.py`, `models.py`, `protocols.py`, `prompt.py`)**: impostazioni tipizzate Pydantic (`Settings`), modelli di dominio/stato e costanti di default inglesi in `models.py` (con re-export retrocompatibili degli schemi LLM), contratti `@runtime_checkable` `Protocol` per Dependency Inversion e Interface Segregation tra layer, template dei prompt English-only con difesa XML anti-prompt-injection.
 
 > [!NOTE]
 > Nessun modulo del layer `core/`, `llm_handler/`, `storage/` o `ui/helpers.py` importa `streamlit`. Questo isolamento consente l'esecuzione completa della suite di test unitari in modalità *headless* senza dipendere dal runtime web.
@@ -57,10 +58,11 @@ All'avvio del modulo, prima di qualsiasi componente UI:
 - **Valore di ritorno:** tupla `(rag_engine, risk_analyzer, asset_extractor, agent_executor)`.
 - **Logica interna passo-passo:**
   1. Calcola i percorsi isolati del workspace tramite `get_workspace_paths(ws_id, getattr(config, "WORKSPACES_DIR", "./workspaces"))`.
-  2. Istanzia `RAGEngine(persist_dir=ws_paths["chroma_dir"], core_kb_dir=ws_paths["rag_documents_dir"])`: sia il database vettoriale ChromaDB (`chroma_db/`) sia la directory sorgente dei documenti RAG caricati dall'utente (`documents_rag/`) sono quindi confinati all'interno del workspace specifico.
-  3. Istanzia `RiskAnalyzer(chain_factory=_chain_factory, rag_engine=rag_engine)`.
-  4. Istanzia `AssetExtractor(chain_factory=_chain_factory, docs_dir=ws_paths["system_documents_dir"])`.
-  5. Istanzia `RiskAgentExecutor(chain_factory=_chain_factory, rag_engine=rag_engine, risk_analyzer=risk_analyzer, asset_extractor=asset_extractor)`.
+  2. Se il workspace è nuovo (`documents_rag/` e `chroma_db/` non esistono ancora), popola automaticamente `ws_paths["rag_documents_dir"]` dai file `.txt`/`.md` presenti in `BASE_RAG_DIR` (`config.CORE_KB_DIR`) tramite `seed_workspace_rag_documents(...)`.
+  3. Istanzia `RAGEngine(persist_dir=ws_paths["chroma_dir"], core_kb_dir=ws_paths["rag_documents_dir"])`: sia il database vettoriale ChromaDB (`chroma_db/`) sia la directory sorgente dei documenti RAG del workspace (`documents_rag/`) sono quindi confinati all'interno del workspace specifico.
+  4. Istanzia `RiskAnalyzer(chain_factory=_chain_factory, rag_engine=rag_engine)`.
+  5. Istanzia `AssetExtractor(chain_factory=_chain_factory, docs_dir=ws_paths["system_documents_dir"])`.
+  6. Istanzia `build_default_executor(chain_factory=_chain_factory, rag_engine=rag_engine, risk_analyzer=risk_analyzer, asset_extractor=asset_extractor)` che restituisce il `RiskAgentExecutor` configurato con il registry dei 6 `IntentHandler`.
 - **Politica di eviction:** la cache conserva fino a **16** workspace attivi contemporaneamente (`max_entries=16`) con scadenza dopo **3600 secondi** (`ttl=3600`) di inattività.
 
 ### 2.3 Risoluzione e Sincronizzazione di `?workspace=<id>`
@@ -102,10 +104,9 @@ In Streamlit, la memoria temporanea `st.session_state` è legata alla **scheda d
 
 Per evitarlo, `app.py` confronta l'ultimo workspace caricato (`loaded_workspace_id`) con quello attuale (`workspace_id`). Se sono diversi (o alla prima apertura della pagina):
 
-1. **Pulisce i campi del tab Report:** chiama `clear_report_widget_keys(st.session_state)` per dimenticare i vecchi valori dei punteggi (`l_*` e `i_*`).
-2. **Azzera i campi UI in cache:** rimuove da `st.session_state` le 8 chiavi dei widget/cache (`"asset_extraction_mode_selector"`, `"rag_sources_cache"`, `"chat_select_box"`, `"rename_chat_title_input"`, `"new_chat_name_input"`, `"manual_new_asset_input"`, `"manual_new_asset_desc"`, `"ollama_health"`).
-3. **Carica il nuovo workspace da disco:** legge `session.json` tramite `repo.load(config.DEFAULT_CONTEXT)` e lo salva in `st.session_state.state_data`.
-4. **Aggiorna i riferimenti della scheda:** imposta `loaded_workspace_id = workspace_id` (così ai refresh successivi sullo stesso workspace non ripete la pulizia) e rimuove `"current_chat"` per aprire automaticamente la chat più recente del nuovo workspace.
+1. **Pulizia centralizzata via `reset_workspace_ui_state(st.session_state)`:** chiama `clear_report_widget_keys(st.session_state)` (dimenticando i punteggi `l_*` e `i_*`) e rimuove le chiavi UI attive del workspace (`"asset_extraction_mode_selector"`, `"chat_select_box"`, `"rename_chat_title_input"`, `"new_chat_name_input"`, `"manual_new_asset_input"`, `"manual_new_asset_desc"`, `"ollama_health"`, `"current_chat"`).
+2. **Carica il nuovo workspace da disco:** legge `session.json` tramite `repo.load(config.DEFAULT_CONTEXT)` e lo salva in `st.session_state.state_data`.
+3. **Aggiorna il riferimento della scheda:** imposta `loaded_workspace_id = workspace_id` (così ai refresh successivi sullo stesso workspace non ripete la pulizia); avendo rimosso `"current_chat"`, al passo successivo apre automaticamente la chat più recente del nuovo workspace.
 
 ### 2.6 Bootstrap Iniziale delle Chat e Sincronizzazione del Contesto Conversazionale
 
@@ -126,7 +127,7 @@ Dopo aver recuperato `state: SessionStateData = st.session_state.state_data`, `a
 Infine `app.py` renderizza l'intestazione e delega il rendering ai moduli di `ui/`:
 
 1. `st.title("Risk Assessment Copilot")`
-2. `sidebar.render_sidebar(state, repo, chat_repo, rag, extractor, chats, workspace_id)`
+2. `sidebar.render_sidebar(state, repo, chat_repo, rag, extractor.document_store, chats, workspace_id)` (passando direttamente il `SystemDocumentStore` in conformità a `SystemDocumentStoreProtocol`)
 3. Crea tre tab tramite `st.tabs(["Assistente Analisi (Chat)", "Report Minacce", "Asset Estratti"])`:
    - `t_chat`: `tab_chat.render_chat_tab(state, repo, chat_repo, executor)`
    - `t_report`: `tab_report.render_report_tab(state, repo, analyzer)`
@@ -154,8 +155,7 @@ sequenceDiagram
     App->>Storage: Istanzia SessionRepository & ChatRepository
 
     alt Cambio o primo caricamento workspace
-        App->>Helpers: clear_report_widget_keys(st.session_state)
-        App->>App: Pop chiavi UI transitorie
+        App->>Helpers: reset_workspace_ui_state(st.session_state)
         App->>Storage: state_data = repo.load(config.DEFAULT_CONTEXT)
     end
 

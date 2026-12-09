@@ -1,6 +1,6 @@
 # 06 — Persistenza Atomica, Sicurezza I/O e Isolamento Workspace
 
-Questo documento descrive il layer [`storage/`](../storage/file_utils.py) e l'architettura di isolamento multi-workspace su disco usata da `Risk_Analysis_Bot`, confrontandola con la modalità legacy a sessione singola o per `session_id`.
+Questo documento descrive il layer [`storage/`](../storage/file_utils.py) e l'architettura di isolamento multi-workspace su disco usata da `Risk_Analysis_Bot`, confrontandola con la modalità standalone a directory globali.
 
 ---
 
@@ -11,7 +11,7 @@ Questo documento descrive il layer [`storage/`](../storage/file_utils.py) e l'ar
 3. [Persistenza Stato Sessione (`SessionRepository`)](#persistenza-stato-sessione-sessionrepository)
 4. [Persistenza Cronologie Chat (`ChatRepository`)](#persistenza-cronologie-chat-chatrepository)
 5. [Layout su Disco dei Workspace Isolati (`./workspaces/<workspace_id>/`)](#layout-su-disco-dei-workspace-isolati-workspacesworkspace_id)
-6. [Modalità Legacy e Modalità `session_id`](#modalità-legacy-e-modalità-session_id)
+6. [Modalità Standalone (Default Globali di `config.py`)](#modalità-standalone-default-globali-di-configpy)
 
 ---
 
@@ -21,11 +21,11 @@ Il layer di persistenza garantisce tre proprietà fondamentali per un'applicazio
 
 1. **Atomicità su disco:** nessuna scrittura parziale può corrompere i file JSON di sessione o delle chat in caso di crash o interruzione improvvisa (`NamedTemporaryFile` + `flush()` + `os.fsync()` + `os.replace()`).
 2. **Thread-safety e assenza di deadlock:** ogni percorso file è protetto da un `threading.RLock` univoco legato al path reale canonico; le operazioni multi-file (come `rename_chat`) acquisiscono i lock in ordine lessicografico globale.
-3. **Path Confinement e Sanitizzazione:** ogni identificativo fornito dall'utente (nome chat, `session_id`, `workspace_id`) viene sanitizzato e verificato tramite `os.path.realpath` e `os.path.commonpath` per impedire attacchi di *path traversal*.
+3. **Path Confinement e Sanitizzazione:** ogni identificativo fornito dall'utente (nome chat, `workspace_id`) viene sanitizzato e verificato tramite `os.path.realpath` e `os.path.commonpath` per impedire attacchi di *path traversal*.
 
 | Modulo | Simboli Principali | Responsabilità |
 | :--- | :--- | :--- |
-| [`storage/file_utils.py`](../storage/file_utils.py) | `get_path_lock`, `strict_sanitize_name`, `sanitize_safe_name`, `ensure_safe_path`, `atomic_write_json` | Lock per-path, sanitizzazione nomi file, confinamento directory, scrittura JSON atomica |
+| [`storage/file_utils.py`](../storage/file_utils.py) | `get_path_lock`, `strict_sanitize_name`, `sanitize_safe_name`, `ensure_safe_path`, `atomic_write_json`, `atomic_write_text`, `decode_text_bytes`, `read_text_with_fallback` | Lock per-path, sanitizzazione nomi file, confinamento directory, scrittura atomica JSON/testo e decodifica file con fallback |
 | [`storage/session_repository.py`](../storage/session_repository.py) | `SessionRepository` | Salvataggio e caricamento validato di `SessionStateData` con quarantena file corrotti |
 | [`storage/chat_repository.py`](../storage/chat_repository.py) | `ChatRepository` | CRUD completo delle conversazioni JSON (`list`, `load`, `save`, `create`, `delete`, `rename`) |
 | [`ui/helpers.py`](../ui/helpers.py) | `sanitize_workspace_id`, `get_workspace_paths`, `save_workspace_rag_documents` | Risoluzione e confinamento dell'albero di directory per singolo workspace |
@@ -98,20 +98,28 @@ def ensure_safe_path(base_dir: str, candidate_path: str) -> str
   2. Invoca `os.path.commonpath([real_base, real_target])`. Se `commonpath` solleva `ValueError` (es. unità diverse su Windows), converte e rilancia `ValueError(f"Unsafe path outside base directory: {candidate_path}")`.
   3. Verifica che `common == real_base` e che `real_target != real_base` (impedendo anche di sovrascrivere o eliminare la directory radice stessa); in caso contrario solleva `ValueError`.
 
-### `atomic_write_json`
+### `atomic_write_json`, `atomic_write_text`, `decode_text_bytes` e `read_text_with_fallback`
 
 ```python
 def atomic_write_json(filepath: str, data: Any, indent: int = 2) -> None
+def atomic_write_text(filepath: str, content: str) -> None
+def decode_text_bytes(
+    raw_bytes: bytes,
+    encodings: Tuple[str, ...] = ("utf-8-sig", "utf-8", "cp1252", "latin-1"),
+    fallback_errors: Optional[str] = "replace",
+) -> Optional[str]
+def read_text_with_fallback(
+    filepath: str,
+    encodings: Tuple[str, ...] = ("utf-8-sig", "cp1252"),
+    fallback_errors: Optional[str] = None,
+) -> Optional[str]
 ```
 
-- **Parametri:** `filepath` (destinazione finale), `data` (struttura serializzabile in JSON), `indent` (indentazione JSON, default `2`).
-- **Comportamento interno:**
-  1. Acquisisce `get_path_lock(filepath)` e calcola `abs_path = os.path.abspath(filepath)` e `parent_dir = os.path.dirname(abs_path) or "."`.
-  2. Garantisce la creazione della directory padre con `os.makedirs(parent_dir, exist_ok=True)`.
-  3. Apre un file temporaneo **nella stessa directory** (`dir=parent_dir`) tramite `tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=parent_dir, prefix=".tmp_", suffix=".json", delete=False)`. Crearlo nella stessa directory garantisce che il rename successivo avvenga sullo stesso filesystem.
-  4. Serializza `data` con `json.dump(data, tmp_file, indent=indent, ensure_ascii=False)`, chiama `tmp_file.flush()` e forza il trasferimento su disco fisico con `os.fsync(tmp_file.fileno())`.
-  5. Esegue lo swap atomico `os.replace(tmp_path, abs_path)`.
-- **Gestione errori:** in caso di eccezione, registra il traceback con `logger.exception(...)`, tenta di rimuovere l'eventuale file temporaneo residuo (`os.remove(tmp_path)`, gestendo eventuali `OSError` con un warning) e rilancia l'eccezione originale.
+- **Scrittura atomica (`_atomic_write`):** sia `atomic_write_json` sia `atomic_write_text` delegano all'helper condiviso `_atomic_write(filepath, writer_fn, suffix)`:
+  1. Acquisisce `get_path_lock(filepath)` e crea `parent_dir` se mancante.
+  2. Apre un file temporaneo **nella stessa directory** (`NamedTemporaryFile(..., dir=parent_dir, prefix=".tmp_", delete=False)`), esegue `writer_fn(tmp_file)`, `flush()` e `os.fsync(...)`.
+  3. Esegue lo swap atomico `os.replace(tmp_path, abs_path)`. In caso di errore, logga il traceback, rimuove il temporaneo e rilancia l'eccezione.
+- **Decodifica testo (`decode_text_bytes` / `read_text_with_fallback`):** utility condivise usate da `RAGEngine`, `SystemDocumentStore` e `ui/helpers.py` per tentare gli encoding in ordine e gestire in modo controllato file binari/corrotti (`fallback_errors=None` vs `"replace"`).
 
 ```mermaid
 sequenceDiagram
@@ -137,17 +145,10 @@ Implementato in [`storage/session_repository.py`](../storage/session_repository.
 ### `__init__`
 
 ```python
-def __init__(
-    self,
-    filepath: str = SESSION_FILE,
-    session_id: Optional[str] = None,
-    sessions_dir: Optional[str] = None,
-) -> None
+def __init__(self, filepath: str = SESSION_FILE) -> None
 ```
 
-Supporta due modalità di risoluzione del percorso:
-- **Modalità percorso diretto (`session_id is None`):** usa direttamente `self.filepath = filepath` (default `config.SESSION_FILE`, ossia `"session_backup.json"`). È la modalità usata da `app.py` nei workspace isolati, passando `filepath=ws_paths["session_file"]`.
-- **Modalità multi-sessione tramite `session_id`:** risolve `base_sessions_dir = sessions_dir or getattr(config, "SESSIONS_DIR", "./sessions")`, sanitizza `session_id` con `sanitize_safe_name(session_id, fallback_prefix="session")`, costruisce `<base_sessions_dir>/<safe_session_id>/session.json` e lo valida con `ensure_safe_path(base_sessions_dir, candidate)`. Imposta `self.session_id = safe_session_id`.
+Imposta direttamente `self.filepath = filepath` (default `config.SESSION_FILE`, ossia `"session_backup.json"`). Nei workspace isolati di `app.py`, riceve `filepath=ws_paths["session_file"]` (`./workspaces/<workspace_id>/session.json`).
 
 ### `save`
 
@@ -180,16 +181,10 @@ Implementato in [`storage/chat_repository.py`](../storage/chat_repository.py), g
 ### `__init__`
 
 ```python
-def __init__(
-    self,
-    chats_dir: str = CHATS_DIR,
-    session_id: Optional[str] = None,
-) -> None
+def __init__(self, chats_dir: str = CHATS_DIR) -> None
 ```
 
-- Se `session_id is None` (usato anche da `app.py` con `chats_dir=ws_paths["chats_dir"]`), imposta `self.chats_dir = chats_dir`.
-- Se `session_id` è fornito, lo sanitizza con `sanitize_safe_name(session_id, fallback_prefix="session")`, costruisce `os.path.join(chats_dir, safe_session_id)` e verifica il path confinement tramite `ensure_safe_path(chats_dir, candidate_dir)`.
-- Garantisce in ogni caso la creazione della directory tramite `os.makedirs(self.chats_dir, exist_ok=True)`.
+Imposta `self.chats_dir = chats_dir` (in `app.py` riceve `chats_dir=ws_paths["chats_dir"]`) e garantisce la creazione della directory tramite `os.makedirs(self.chats_dir, exist_ok=True)`.
 
 ### Helper Interni: `_sanitize_filename` e `_get_path`
 
@@ -255,13 +250,13 @@ def rename_chat(self, old_name: str, new_name: str) -> Tuple[bool, str]
 - **Parametri:** `old_name` (nome attuale della chat), `new_name` (nuovo nome proposto dall'utente).
 - **Valore di ritorno:** tupla `(successo: bool, nome_finale_o_errore: str)`.
 - **Comportamento interno e prevenzione deadlock:**
-  1. Sanitizza `new_name` con `strict_sanitize_name(new_name)`. A differenza di `create_chat`, una stringa composta solo da caratteri illegali o vuota viene rifiutata (`(False, "Il nuovo nome non è valido o contiene solo caratteri non ammessi.")`) anziché generare un timestamp automatico.
+  1. Sanitizza `new_name` con `strict_sanitize_name(new_name)`. A differenza di `create_chat`, una stringa composta solo da caratteri illegali o vuota viene rifiutata (`(False, "The new name is invalid or contains only disallowed characters.")`) anziché generare un timestamp automatico.
   2. Calcola `old_path = self._get_path(old_name)` e `new_path = self._get_path(clean_new)`.
   3. **Ordinamento lock anti-deadlock:** costruisce `lock_paths = sorted({os.path.abspath(old_path), os.path.abspath(new_path)})`, quindi acquisisce `first_lock = get_path_lock(lock_paths[0])` e, se i due percorsi sono distinti, `second_lock = get_path_lock(lock_paths[1])`. Acquisire sempre i lock in ordine lessicografico globale garantisce l'assenza di deadlock anche se due thread rinominano contemporaneamente `A -> B` e `B -> A`.
   4. Nel blocco protetto (con rilascio garantito di `second_lock` in `finally`):
-     - Se `old_path` non esiste -> `(False, f"La chat '{old_name}' non esiste.")`.
+     - Se `old_path` non esiste -> `(False, f"Chat '{old_name}' does not exist.")`.
      - Se `os.path.abspath(old_path) == os.path.abspath(new_path)` -> no-op, restituisce `(True, clean_new)`.
-     - Se `new_path` esiste già -> `(False, f"Esiste già una chat con il nome '{clean_new}'.")`.
+     - Se `new_path` esiste già -> `(False, f"A chat named '{clean_new}' already exists.")`.
      - Esegue `os.replace(old_path, new_path)` e restituisce `(True, clean_new)` (oppure `(False, ...)` in caso di eccezione).
 
 ---
@@ -334,21 +329,15 @@ flowchart TD
     GWP --> RAG["RAGEngine(persist_dir=chroma_dir, core_kb_dir=rag_documents_dir)"]
 ```
 
-> **Nota sui file RAG di workspace:** quando l'utente carica documenti RAG dalla sidebar, `ui/sidebar.py` li salva nella cartella `ws_paths["rag_documents_dir"]` tramite `save_workspace_rag_documents(rag_docs_dir, text_sources)` (con verifica `os.path.realpath` + `os.path.commonpath` e supporto `.txt`/`.md`) e li indicizza immediatamente nel `RAGEngine` isolato tramite `add_documents_from_texts`.
+> **Nota sui file RAG di workspace:** alla creazione di un nuovo workspace, `app.py` popola automaticamente `ws_paths["rag_documents_dir"]` dai file `.txt`/`.md` presenti in `BASE_RAG_DIR` (`./base_rag_documents`) tramite `seed_workspace_rag_documents(...)`. Quando l'utente carica ulteriori documenti RAG dalla sidebar, `ui/sidebar.py` (`_render_rag_manager`) delega a `rag_engine.add_and_persist_documents(text_sources)`, che indicizza immediatamente i testi e li salva nella cartella `ws_paths["rag_documents_dir"]` tramite `RAGEngine.save_source_documents(...)` (con verifica `ensure_safe_path` e scrittura atomica `atomic_write_text`). In `ui/helpers.py`, `save_workspace_rag_documents` rimane come wrapper retrocompatibile verso `RAGEngine.save_source_documents`.
 
 ---
 
-## Modalità Legacy e Modalità `session_id`
+## Modalità Standalone (Default Globali di `config.py`)
 
-Oltre all'albero `./workspaces/<workspace_id>/` introdotto per l'entrypoint `app.py`, i moduli di configurazione e storage mantengono la piena retrocompatibilità con due modalità alternative (utilizzate anche nei test unitari o in integrazioni programmatiche):
+Oltre all'albero `./workspaces/<workspace_id>/` orchestrato da `app.py`, i moduli di configurazione e storage mantengono i default globali per esecuzioni standalone (script CLI, test o integrazioni programmatiche):
 
-1. **Modalità Legacy (directory globali di `config.py`):**
-   - `SESSION_FILE` (`session_backup.json` nella directory di lavoro) tramite `SessionRepository()` senza argomenti.
-   - `CHATS_DIR` (`./chats`) tramite `ChatRepository()` senza argomenti.
-   - `ASSET_DOCS_DIR` (`./system_documents`) tramite `AssetExtractor()` / `SystemDocumentStore`.
-   - `CORE_KB_DIR` (`./base_rag_documents`, con alias `BASE_RAG_DIR` / `CORE_KB_DIR`) e `CHROMA_PERSIST_DIR` (`./chroma_db`) per `RAGEngine`.
-2. **Modalità Tenant/Sessione tramite `session_id`:**
-   - `SessionRepository(session_id="...", sessions_dir="./sessions")` salva lo stato in `./sessions/<safe_session_id>/session.json`.
-   - `ChatRepository(chats_dir="./chats", session_id="...")` salva le chat in `./chats/<safe_session_id>/`.
-   - `SystemDocumentStore(docs_dir="./system_documents", workspace_id="...")` salva i documenti in `./system_documents/<sanitized_ws>/`.
-   - Tutti i percorsi derivati da `session_id` o `workspace_id` applicano sanitizzazione e confinamento tramite `ensure_safe_path` o `os.path.commonpath`.
+- `SESSION_FILE` (`session_backup.json` nella directory di lavoro) tramite `SessionRepository()` senza argomenti.
+- `CHATS_DIR` (`./chats`) tramite `ChatRepository()` senza argomenti.
+- `ASSET_DOCS_DIR` (`./system_documents`) tramite `AssetExtractor()` / `SystemDocumentStore` (con isolamento opzionale `SystemDocumentStore(docs_dir=..., workspace_id="...")`).
+- `CORE_KB_DIR` (`./base_rag_documents`, alias `BASE_RAG_DIR` / `CORE_KB_DIR`) e `CHROMA_PERSIST_DIR` (`./chroma_db`) per `RAGEngine`.
