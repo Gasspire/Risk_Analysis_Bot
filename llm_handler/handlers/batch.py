@@ -1,15 +1,16 @@
 from typing import Tuple
 
-from core.risk_analyzer import RiskAnalyzer
-from llm_handler.formatting import get_risk_indicator
+from llm_handler.formatting import format_assessment_summary_list
+from llm_handler.handlers.base import IntentRequest
 from models import SessionStateData
+from protocols import RiskAnalyzerProtocol
 
 
 def handle_batch_assessment(
     state: SessionStateData,
-    risk_analyzer: RiskAnalyzer,
+    risk_analyzer: RiskAnalyzerProtocol,
 ) -> Tuple[str, SessionStateData]:
-    """Esegue la valutazione batch di tutte le minacce presenti nello stato."""
+    """Run batch risk evaluation across all threats currently loaded in state."""
     if not state.assessment_results:
         return (
             "No threats present in the assessment report to evaluate. Please load a threat file before proceeding.",
@@ -24,25 +25,24 @@ def handle_batch_assessment(
         num_iterations=state.num_iterations,
     )
 
-    summary_lines = [
-        f"### Batch Assessment Completed ({len(state.assessment_results)} threats processed)\n"
-    ]
-
-    sorted_threats = sorted(
-        state.assessment_results, key=lambda x: x.risk_factor, reverse=True
+    return (
+        format_assessment_summary_list(
+            records=state.assessment_results,
+            header=f"Batch Assessment Completed ({len(state.assessment_results)} threats processed)",
+            sort_by_risk=True,
+        ),
+        state,
     )
 
-    for record in sorted_threats:
-        if getattr(record, "status", None) == "ERROR":
-            err_detail = getattr(record, "error_message", None)
-            detail_suffix = f" — {err_detail}" if err_detail else ""
-            summary_lines.append(
-                f"- ⚠️ **{record.threat}** | Status: **ERROR**{detail_suffix}"
-            )
-            continue
 
-        icon, label = get_risk_indicator(record.risk_factor)
-        summary_lines.append(
-            f"- {icon} **{record.threat}** | Likelihood: {record.likelihood}/5 | Impact: {record.impact}/5 | **Risk Factor: {record.risk_factor}/25 ({label})**"
+class BatchAssessmentHandler:
+    """IntentHandler adapter for batch threat evaluation."""
+
+    def __init__(self, risk_analyzer: RiskAnalyzerProtocol) -> None:
+        self.risk_analyzer = risk_analyzer
+
+    def handle(self, request: IntentRequest) -> Tuple[str, SessionStateData]:
+        return handle_batch_assessment(
+            state=request.state,
+            risk_analyzer=self.risk_analyzer,
         )
-    return "\n".join(summary_lines), state

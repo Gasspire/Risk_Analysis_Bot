@@ -2,12 +2,16 @@ import uuid
 from typing import Any, Dict, Optional, Tuple
 
 import prompt
-from core.llm_chains import LLMChainFactory
-from core.risk_analyzer import RiskAnalyzer
-from llm_handler.formatting import get_risk_indicator
-from llm_handler.handlers.common import clean_optional_str, invoke_structured_prompt
-from llm_handler.handlers.schemas import StateExtractionSchema
-from models import BotStateEnum, EvaluationStatus, SessionStateData, ThreatRecord
+from llm_handler.formatting import format_single_threat_result
+from llm_handler.handlers.base import IntentRequest
+from llm_handler.handlers.common import (
+    clean_optional_str,
+    invoke_structured_prompt,
+    normalize_command_phrase,
+)
+from core.schemas import StateExtractionSchema
+from models import BotStateEnum, SessionStateData, ThreatRecord
+from protocols import LLMChainFactoryProtocol, RiskAnalyzerProtocol
 
 _NO_MEASURES_PHRASES = {
     "none",
@@ -17,50 +21,26 @@ _NO_MEASURES_PHRASES = {
     "no controls",
     "nothing",
     "n/a",
-    "nessuna",
-    "nessuno",
-    "nessuna misura",
-    "nessuna misura di sicurezza",
-    "niente",
-    "non ce ne sono",
-    "non ci sono",
-    "non ci sono misure",
-    "non ne abbiamo",
-    "senza misure",
     "zero",
 }
 
 _CONFIRM_PHRASES = {
     "confirm",
-    "conferma",
-    "confermo",
+    "confirmed",
     "yes",
-    "si",
-    "sì",
     "ok",
     "proceed",
-    "procedi",
-    "avvia",
     "start",
     "go",
-    "vai",
 }
 
 
-def _normalize_phrase(user_input: str) -> str:
-    return user_input.strip().lstrip("/").rstrip(".,;:!?").strip().lower()
+def _is_explicit_no_measures(user_input: str) -> bool:
+    return normalize_command_phrase(user_input) in _NO_MEASURES_PHRASES
 
 
-def _is_explicit_no_measures(
-    user_input: str,
-) -> bool:  # Funziona anche se non è in _no_measures_phrases
-    return _normalize_phrase(user_input) in _NO_MEASURES_PHRASES
-
-
-def _is_confirm_command(
-    user_input: str,
-) -> bool:  # Funziona solo con le parole precise in confirm_phrases
-    return _normalize_phrase(user_input) in _CONFIRM_PHRASES
+def _is_confirm_command(user_input: str) -> bool:
+    return normalize_command_phrase(user_input) in _CONFIRM_PHRASES
 
 
 def _format_missing_parameters_message(
@@ -84,7 +64,7 @@ def _format_missing_parameters_message(
         f"- **Affected Assets:** {assets or '*(missing)*'}\n"
         f"- **Security Measures:** {measures or '*(missing)*'}\n\n"
         f"Please specify the following missing parameter(s): **{missing_str}**.\n"
-        "*(Reply `None` / `nessuna` if no security measures are in place, or type `cancel` / `annulla` to abort.)*"
+        "*(Reply `None` if no security measures are in place, or type `cancel` to abort.)*"
     )
 
 
@@ -104,8 +84,8 @@ def _format_confirmation_recap(
         f"- **Threat:** {threat}\n"
         f"- **Affected Assets:** {assets}\n"
         f"- **Security Measures:** {measures}\n\n"
-        "Reply `confirm` / `conferma` to start the risk analysis, specify any changes to the parameters above, "
-        "or type `cancel` / `annulla` to abort."
+        "Reply `confirm` to start the risk analysis, specify any changes to the parameters above, "
+        "or type `cancel` to abort."
     )
 
 
@@ -114,7 +94,7 @@ def _execute_single_threat_analysis(
     assets: str,
     measures: str,
     state: SessionStateData,
-    risk_analyzer: RiskAnalyzer,
+    risk_analyzer: RiskAnalyzerProtocol,
 ) -> Tuple[str, SessionStateData]:
     state.pending_threat = None
     state.bot_state = BotStateEnum.IDLE
@@ -134,41 +114,7 @@ def _execute_single_threat_analysis(
         num_iterations=state.num_iterations,
     )
     state.assessment_results.append(evaluated_record)
-
-    if getattr(evaluated_record, "status", None) == EvaluationStatus.ERROR:
-        err_detail = (
-            getattr(evaluated_record, "error_message", None)
-            or "Unknown evaluation error."
-        )
-        report = (
-            f"### Threat Analysis Failed\n\n"
-            f"- **Threat:** {evaluated_record.threat}\n"
-            f"- **Affected Assets:** {evaluated_record.affected_assets}\n"
-            f"- **Security Measures:** {evaluated_record.security_measures}\n"
-            f"- **Status:** ⚠️ **ERROR**\n"
-            f"- **Error Details:** {err_detail}\n\n"
-            f"The threat evaluation encountered an error and could not be completed."
-        )
-        return report, state
-
-    icon, label = get_risk_indicator(evaluated_record.risk_factor)
-    report = (
-        f"### Threat Analysis Completed\n\n"
-        f"- **Threat:** {evaluated_record.threat}\n"
-        f"- **Affected Assets:** {evaluated_record.affected_assets}\n"
-        f"- **Security Measures:** {evaluated_record.security_measures}\n\n"
-        f"---\n\n"
-        f"**Evaluation Results:**\n"
-        f"- 🛡️ **Preventive Measures:** {evaluated_record.preventive_measures}\n"
-        f"- 🩹 **Mitigative Measures:** {evaluated_record.mitigative_measures}\n"
-        f"- 📈 **Likelihood Score:** {evaluated_record.likelihood}/5\n"
-        f"  - *Reasoning:* {evaluated_record.likelihood_reasoning}\n"
-        f"- 💥 **Impact Score:** {evaluated_record.impact}/5\n"
-        f"  - *Reasoning:* {evaluated_record.impact_reasoning}\n\n"
-        f"**Final Risk Factor:** {icon} {evaluated_record.risk_factor}/25 ({label})\n\n"
-        f"The threat has been successfully analyzed and added to the assessment report."
-    )
-    return report, state
+    return format_single_threat_result(evaluated_record), state
 
 
 def _extract_parameters(
@@ -176,7 +122,7 @@ def _extract_parameters(
     current_threat: Optional[str],
     current_assets: Optional[str],
     current_measures: Optional[str],
-    chain_factory: LLMChainFactory,
+    chain_factory: LLMChainFactoryProtocol,
 ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     extracted = invoke_structured_prompt(
         chain_factory=chain_factory,
@@ -198,11 +144,11 @@ def _extract_parameters(
 def handle_single_threat_analysis(
     user_input: str,
     state: SessionStateData,
-    risk_analyzer: RiskAnalyzer,
-    chain_factory: LLMChainFactory,
+    risk_analyzer: RiskAnalyzerProtocol,
+    chain_factory: LLMChainFactoryProtocol,
     entities: Dict[str, Any],
 ) -> Tuple[str, SessionStateData]:
-    """Gestisce raccolta parametri, recap/conferma e valutazione di una singola minaccia."""
+    """Handle parameter collection, confirmation recap, and single-threat risk evaluation."""
     pending = state.pending_threat or {}
 
     current_threat = clean_optional_str(
@@ -297,3 +243,24 @@ def handle_single_threat_analysis(
 
     state.bot_state = BotStateEnum.AWAITING_THREAT_CONFIRMATION
     return _format_confirmation_recap(threat, assets, measures), state
+
+
+class SingleThreatHandler:
+    """IntentHandler adapter for single-threat analysis."""
+
+    def __init__(
+        self,
+        risk_analyzer: RiskAnalyzerProtocol,
+        chain_factory: LLMChainFactoryProtocol,
+    ) -> None:
+        self.risk_analyzer = risk_analyzer
+        self.chain_factory = chain_factory
+
+    def handle(self, request: IntentRequest) -> Tuple[str, SessionStateData]:
+        return handle_single_threat_analysis(
+            user_input=request.user_input,
+            state=request.state,
+            risk_analyzer=self.risk_analyzer,
+            chain_factory=self.chain_factory,
+            entities=request.entities,
+        )

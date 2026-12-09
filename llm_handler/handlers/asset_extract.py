@@ -1,17 +1,19 @@
 import logging
 from typing import Tuple
 
-from core.asset_extractor import AssetExtractor
+from core.asset_extraction.deduplicator import merge_asset_records
+from llm_handler.handlers.base import IntentRequest
 from models import SessionStateData
+from protocols import AssetExtractionServiceProtocol
 
 logger = logging.getLogger(__name__)
 
 
 def handle_asset_extract(
     state: SessionStateData,
-    asset_extractor: AssetExtractor,
+    asset_extractor: AssetExtractionServiceProtocol,
 ) -> Tuple[str, SessionStateData]:
-    """Estrae gli asset proteggibili dalla documentazione e li unisce allo stato senza duplicati."""
+    """Extract protectable assets from system documentation and merge them into state without duplicates."""
     selected_mode = getattr(state, "asset_extraction_mode", "contextual")
     has_docs = bool(asset_extractor.list_documents())
     extra_text = "" if has_docs else state.general_context
@@ -45,17 +47,9 @@ def handle_asset_extract(
             state,
         )
 
-    existing_map = {a.name.lower(): a for a in state.extracted_assets}
-    for item in res.described_assets:
-        key = item.name.lower()
-        if key not in existing_map:
-            state.extracted_assets.append(item)
-            existing_map[key] = item
-        elif (
-            existing_map[key].description in ("", "Descrizione non disponibile.")
-            and item.description
-        ):
-            existing_map[key].description = item.description
+    state.extracted_assets, _ = merge_asset_records(
+        state.extracted_assets, res.described_assets
+    )
 
     assets_bullets = "\n".join(
         f"- **{item.name}**: {item.description}" for item in res.described_assets
@@ -85,3 +79,16 @@ def handle_asset_extract(
         f"{assets_bullets}"
     )
     return report, state
+
+
+class AssetExtractHandler:
+    """IntentHandler adapter for system asset extraction."""
+
+    def __init__(self, asset_extractor: AssetExtractionServiceProtocol) -> None:
+        self.asset_extractor = asset_extractor
+
+    def handle(self, request: IntentRequest) -> Tuple[str, SessionStateData]:
+        return handle_asset_extract(
+            state=request.state,
+            asset_extractor=self.asset_extractor,
+        )

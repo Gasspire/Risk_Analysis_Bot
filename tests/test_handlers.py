@@ -151,6 +151,13 @@ def test_handle_rag_info_success_history_and_error(mock_rag_engine):
     assert "What is the DMZ?" in invoked_input
     assert "Current Question:\nWhich firewall protects it?" in invoked_input
 
+    chain.invoke.side_effect = [
+        RuntimeError("Transient Ollama timeout"),
+        SimpleNamespace(content="Recovered after retry."),
+    ]
+    retry_resp, _ = handle_rag_info("Explain policy", state, mock_rag_engine, factory)
+    assert retry_resp == "Recovered after retry."
+
     chain.invoke.side_effect = RuntimeError("LLM unreachable")
     err_resp, _ = handle_rag_info("Explain policy", state, mock_rag_engine, factory)
     assert "An error occurred while querying the knowledge base" in err_resp
@@ -200,10 +207,10 @@ def test_handle_single_threat_full_flow_missing_none_recap_modify_confirm(
     assert "Auth Gateway" in resp_assets
     assert "security measures" in resp_assets
 
-    # Step 3: User answers "nessuna" -> fast-path sets security_measures="None" and enters confirmation
+    # Step 3: User answers "none" -> fast-path sets security_measures="None" and enters confirmation
     factory.get_llm.reset_mock()
     resp_none, state = handle_single_threat_analysis(
-        "nessuna", state, analyzer, factory, {}
+        "none", state, analyzer, factory, {}
     )
     factory.get_llm.assert_not_called()
     assert state.bot_state == BotStateEnum.AWAITING_THREAT_CONFIRMATION
@@ -227,7 +234,7 @@ def test_handle_single_threat_full_flow_missing_none_recap_modify_confirm(
     assert "MFA" in resp_mod
     analyzer.evaluate_single_threat.assert_not_called()
 
-    # Step 5: User replies "conferma" -> runs evaluate_single_threat and returns to IDLE
+    # Step 5: User replies "confirm" -> runs evaluate_single_threat and returns to IDLE
     analyzer.evaluate_single_threat.return_value = sample_threat_factory(
         threat_id="t1",
         threat="Token Theft",
@@ -235,7 +242,7 @@ def test_handle_single_threat_full_flow_missing_none_recap_modify_confirm(
         security_measures="MFA",
     )
     resp_final, state = handle_single_threat_analysis(
-        "conferma", state, analyzer, factory, {}
+        "confirm", state, analyzer, factory, {}
     )
     analyzer.evaluate_single_threat.assert_called_once()
     assert state.bot_state == BotStateEnum.IDLE
@@ -384,7 +391,9 @@ def test_handle_reevaluate_filtered_numeric_operators(sample_threat_factory):
         "1"
     ]
     assert [r.id for r in filter_threats_by_condition(records, "impact == 4")] == ["1"]
-    assert [r.id for r in filter_threats_by_condition(records, "impatto >= 4")] == ["1"]
+    assert [
+        r.id for r in filter_threats_by_condition(records, "risk factor >= 12")
+    ] == ["1"]
 
     analyzer = MagicMock()
     analyzer.evaluate_list_of_threats.return_value = [r_high]
@@ -938,11 +947,11 @@ def test_handle_reevaluate_filtered_short_keywords_and_intersection_and_rischio_
         risk_factor=12,
     )
 
-    # 1) "rischio >= 12" numeric filter
+    # 1) "risk factor >= 12" numeric filter
     assert [
         r.id
         for r in filter_threats_by_condition(
-            [db_low, db_high, ai_threat], "rischio >= 12"
+            [db_low, db_high, ai_threat], "risk factor >= 12"
         )
     ] == ["db-high", "ai-1"]
 
