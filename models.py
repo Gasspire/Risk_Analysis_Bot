@@ -1,8 +1,14 @@
+"""Core domain models, state enums, and domain constants for Risk Analysis Bot."""
+
 from enum import Enum
-from typing import Annotated, Any, Dict, List, Literal, Optional
+from typing import Annotated, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+DEFAULT_UNCLASSIFIED_MEASURES = "Not yet classified"
+DEFAULT_PENDING_REASONING = "Pending evaluation."
+DEFAULT_UNAVAILABLE_DESCRIPTION = "Description not available."
 
 
 class BotStateEnum(str, Enum):
@@ -14,7 +20,7 @@ class BotStateEnum(str, Enum):
 
 
 class EvaluationStatus(str, Enum):
-    """Stato esplicito di valutazione di un record di minaccia."""
+    """Explicit evaluation lifecycle status of a threat record."""
 
     PENDING = "PENDING"
     EVALUATED = "EVALUATED"
@@ -31,38 +37,51 @@ class IntentType(str, Enum):
     UNKNOWN = "unknown"
 
 
-class IntentOutput(BaseModel):
-    intent: IntentType = Field(
-        description="The identified intent. Must be exactly one of the defined Enum values."
-    )
-    extracted_entities: Dict[str, Any] = Field(
-        default_factory=dict,
-        description="Any extracted entities from the user prompt like threat name, affected assets, or security measures.",
-    )
-
-
 class ThreatRecord(BaseModel):
-    """Rappresenta una singola minaccia con i relativi punteggi e stato di valutazione."""
+    """Represents a single threat with risk scores, reasoning, and evaluation status."""
 
     id: NonEmptyStr
     threat: NonEmptyStr
     affected_assets: NonEmptyStr
     security_measures: NonEmptyStr
-    preventive_measures: str = "Non ancora classificate"
-    mitigative_measures: str = "Non ancora classificate"
+    preventive_measures: str = DEFAULT_UNCLASSIFIED_MEASURES
+    mitigative_measures: str = DEFAULT_UNCLASSIFIED_MEASURES
     likelihood: int = Field(default=1, ge=1, le=5)
     impact: int = Field(default=1, ge=1, le=5)
     risk_factor: int = Field(default=1, ge=1, le=25)
-    likelihood_reasoning: str = "Da valutare."
-    impact_reasoning: str = "Da valutare."
+    likelihood_reasoning: str = DEFAULT_PENDING_REASONING
+    impact_reasoning: str = DEFAULT_PENDING_REASONING
     status: EvaluationStatus = Field(default=EvaluationStatus.PENDING)
     error_message: Optional[str] = Field(default=None)
 
     @model_validator(mode="after")
     def _sync_risk_factor(self) -> "ThreatRecord":
-        """Garantisce l'invariante di dominio risk_factor == likelihood * impact."""
+        """Enforce the domain invariant risk_factor == likelihood * impact."""
         self.risk_factor = self.likelihood * self.impact
         return self
+
+    def has_classified_measures(self) -> bool:
+        """Return True if both preventive and mitigative measures have been classified."""
+        return (
+            self.preventive_measures.strip() != DEFAULT_UNCLASSIFIED_MEASURES
+            and self.mitigative_measures.strip() != DEFAULT_UNCLASSIFIED_MEASURES
+        )
+
+    def has_reasoning(
+        self, dimension: Optional[Literal["likelihood", "impact"]] = None
+    ) -> bool:
+        """Return True if the requested reasoning dimension (or both) is populated."""
+
+        def _is_populated(text: Optional[str]) -> bool:
+            return bool(text and text.strip() not in ("", DEFAULT_PENDING_REASONING))
+
+        if dimension == "likelihood":
+            return _is_populated(self.likelihood_reasoning)
+        if dimension == "impact":
+            return _is_populated(self.impact_reasoning)
+        return _is_populated(self.likelihood_reasoning) and _is_populated(
+            self.impact_reasoning
+        )
 
     def update_scores(
         self,
@@ -71,7 +90,7 @@ class ThreatRecord(BaseModel):
         status: Optional[EvaluationStatus] = None,
         clear_error: bool = False,
     ) -> "ThreatRecord":
-        """Aggiorna in modo validato e atomico i punteggi e lo stato della minaccia."""
+        """Atomically update validated scores and evaluation status."""
         for field_name, value in (("likelihood", likelihood), ("impact", impact)):
             if value is not None:
                 if (
@@ -80,7 +99,7 @@ class ThreatRecord(BaseModel):
                     or not (1 <= value <= 5)
                 ):
                     raise ValueError(
-                        f"{field_name} deve essere un intero compreso tra 1 e 5, ricevuto: {value!r}"
+                        f"{field_name} must be an integer between 1 and 5, got: {value!r}"
                     )
 
         if likelihood is not None:
@@ -102,7 +121,7 @@ class ExtractedAssetRecord(BaseModel):
         description="The canonical name of the protectable asset."
     )
     description: str = Field(
-        default="Descrizione non disponibile.",
+        default=DEFAULT_UNAVAILABLE_DESCRIPTION,
         description="A concise 1-2 sentence description of the asset's role and function based strictly on the system documents.",
     )
 
@@ -123,98 +142,41 @@ class SessionStateData(BaseModel):
     num_iterations: int = Field(default=1, ge=1, le=10)
     asset_extraction_mode: Literal["contextual", "clustering"] = "contextual"
 
+    def active_intent(self) -> Optional[IntentType]:
+        """Return the active multi-turn IntentType implied by current bot_state/flow fields."""
+        if (
+            self.bot_state
+            in (
+                BotStateEnum.AWAITING_THREAT_DETAILS,
+                BotStateEnum.AWAITING_THREAT_CONFIRMATION,
+            )
+            or self.pending_threat is not None
+        ):
+            return IntentType.SINGLE_THREAT_ANALYSIS
 
-class MeasureAnalysis(BaseModel):
-    measure_name: NonEmptyStr = Field(
-        description="The exact name of the security measure from the input."
-    )
-    is_preventive: bool = Field(
-        description="True if the measure acts BEFORE the incident to reduce its probability."
-    )
-    preventive_rationale: str = Field(
-        description="Brief explanation of why it acts preventively, or 'N/A' if it does not."
-    )
-    is_mitigative: bool = Field(
-        description="True if the measure acts DURING or AFTER the incident (including detection) to reduce damage."
-    )
-    mitigative_rationale: str = Field(
-        description="Brief explanation of why it acts mitigatively, or 'N/A' if it does not."
-    )
+        if (
+            self.bot_state
+            in (
+                BotStateEnum.AWAITING_THREAT_SELECTION,
+                BotStateEnum.DISCUSSING_THREAT,
+            )
+            or bool(self.pending_discussion_candidates)
+            or self.active_threat_id is not None
+        ):
+            return IntentType.DISCUSS_MODIFY
 
-
-class TypeOfMeasures(BaseModel):
-    measures: List[MeasureAnalysis] = Field(
-        description="List containing the analysis for EVERY security measure provided in the input."
-    )
-
-
-class ImpactOutput(BaseModel):
-    worst_case_scenario: str = Field(
-        description="Describe the worst credible physical, logical, or data damage to the explicitly affected assets, assuming the threat is fully successful."
-    )
-    mitigative_controls_evaluation: str = Field(
-        description="Evaluate if the provided mitigative controls actually limit the physical/business damage, or if they merely detect/record it."
-    )
-    human_safety_and_business_impact: str = Field(
-        description="Assess the specific consequences on human life, physical property, data confidentiality, and organizational continuity based on the mitigated worst-case scenario."
-    )
-    impact_reasoning: NonEmptyStr = Field(
-        description="A concise summary (max 60 words) combining the previous three points to justify the final impact level."
-    )
-    impact_score: int = Field(
-        ...,
-        ge=1,
-        le=5,
-        description="Integer value from 1 to 5 representing the final impact score based strictly on the scales.",
-    )
+        return None
 
 
-class LikelihoodOutput(BaseModel):
-    historical_frequency_analysis: str = Field(
-        description="Analyze the natural or historical frequency of the threat. Is it continuous, frequent, occasional, or rare?"
-    )
-    preventive_controls_evaluation: str = Field(
-        description="Evaluate how the explicitly provided preventive controls obstruct the threat."
-    )
-    ease_of_execution: str = Field(
-        description="Assess how easily the threat can materialize given the specific environment and remaining vulnerabilities."
-    )
-    likelihood_reasoning: NonEmptyStr = Field(
-        description="A concise summary (max 60 words) combining the previous three points to justify the final likelihood level."
-    )
-    likelihood_score: int = Field(
-        ...,
-        ge=1,
-        le=5,
-        description="Integer value from 1 to 5 representing the final likelihood score based strictly on the scales.",
-    )
-
-
-class SynthesisOutput(BaseModel):
-    synthesized_reasoning: NonEmptyStr = Field(
-        description="A coherent, single reasoning of max 80 words that strictly justifies the provided Final Score, ignoring conflicting information."
-    )
-
-
-class ClusterAssetEvaluation(BaseModel):
-    cluster_id: int = Field(
-        description="The integer ID of the evaluated semantic cluster."
-    )
-    contains_protectable_assets: bool = Field(
-        description="True if the cluster contains hardware, software, data, network, facility, or human/clinical assets that require protection in a risk assessment."
-    )
-    extracted_assets: List[str] = Field(
-        description="Clean, canonical names of the protectable assets identified within this cluster (empty list if contains_protectable_assets is False)."
-    )
-
-
-class AssetExtractionOutput(BaseModel):
-    clusters_evaluation: List[ClusterAssetEvaluation] = Field(
-        description="Non-empty list containing the evaluation for EVERY semantic cluster provided in the input."
-    )
-
-
-class AssetDescriptionsOutput(BaseModel):
-    assets: List[ExtractedAssetRecord] = Field(
-        description="List containing each input asset name paired with its context-grounded description."
-    )
+# Backward-compatible re-exports of LLM output schemas (canonical home: core.schemas)
+from core.schemas import (  # noqa: E402, F401
+    AssetDescriptionsOutput,
+    AssetExtractionOutput,
+    ClusterAssetEvaluation,
+    ImpactOutput,
+    IntentOutput,
+    LikelihoodOutput,
+    MeasureAnalysis,
+    SynthesisOutput,
+    TypeOfMeasures,
+)

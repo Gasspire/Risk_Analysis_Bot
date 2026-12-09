@@ -492,7 +492,7 @@ def test_intent_and_contextual_asset_examples_schema_validity() -> None:
         for obj in _extract_json_objects(prompt.CONTEXTUAL_ASSET_EXAMPLES)
         if "assets" in obj
     ]
-    assert len(ctx_objs) == 2
+    assert len(ctx_objs) == 1
     for obj in ctx_objs:
         validated_ctx = models.AssetDescriptionsOutput.model_validate(obj)
         assert len(validated_ctx.assets) >= 3
@@ -512,7 +512,7 @@ def test_state_extractor_prompt_documents_none_security_measures_rule() -> None:
         "input",
     }
     assert '"security_measures": "None"' in prompt.STATE_EXTRACTOR_PROMPT
-    assert "nessuna" in prompt.STATE_EXTRACTOR_PROMPT.lower()
+    assert "no security measures" in prompt.STATE_EXTRACTOR_PROMPT.lower()
     assert "not null" in prompt.STATE_EXTRACTOR_PROMPT.lower()
 
 

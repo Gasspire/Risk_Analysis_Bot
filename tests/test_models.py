@@ -49,11 +49,11 @@ def test_threat_record_and_session_state_defaults():
     assert record.likelihood == 1
     assert record.impact == 1
     assert record.risk_factor == 1
-    assert record.preventive_measures == "Non ancora classificate"
-    assert record.mitigative_measures == "Non ancora classificate"
+    assert record.preventive_measures == "Not yet classified"
+    assert record.mitigative_measures == "Not yet classified"
 
     asset = ExtractedAssetRecord(name="Core Database")
-    assert asset.description == "Descrizione non disponibile."
+    assert asset.description == "Description not available."
 
     state = SessionStateData()
     assert state.bot_state == BotStateEnum.IDLE
@@ -140,8 +140,20 @@ def test_evaluation_status_and_threat_record_defaults():
     assert record.security_measures == "MFA"
     assert record.status == EvaluationStatus.PENDING
     assert record.error_message is None
-    assert record.likelihood_reasoning == "Da valutare."
-    assert record.impact_reasoning == "Da valutare."
+    assert record.likelihood_reasoning == "Pending evaluation."
+    assert record.impact_reasoning == "Pending evaluation."
+    assert record.preventive_measures == "Not yet classified"
+    assert record.mitigative_measures == "Not yet classified"
+    assert record.has_classified_measures() is False
+    assert record.has_reasoning() is False
+
+    record.preventive_measures = "MFA"
+    record.mitigative_measures = "SIEM"
+    record.likelihood_reasoning = "Strong MFA reduces likelihood."
+    assert record.has_classified_measures() is True
+    assert record.has_reasoning("likelihood") is True
+    assert record.has_reasoning("impact") is False
+    assert record.has_reasoning() is False
 
     err_record = ThreatRecord(
         id="t-err",
@@ -302,7 +314,7 @@ def test_session_state_legacy_json_backward_compatibility():
     assert threat.risk_factor == 12
     assert threat.status == EvaluationStatus.PENDING
     assert threat.error_message is None
-    assert restored.extracted_assets[0].description == "Descrizione non disponibile."
+    assert restored.extracted_assets[0].description == "Description not available."
 
 
 def test_threat_record_update_scores_valid_and_clear_error():

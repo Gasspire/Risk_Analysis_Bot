@@ -8,8 +8,11 @@ from models import BotStateEnum, SessionStateData
 from storage.chat_repository import ChatRepository
 from storage.file_utils import (
     atomic_write_json,
+    atomic_write_text,
+    decode_text_bytes,
     ensure_safe_path,
     get_path_lock,
+    read_text_with_fallback,
     sanitize_safe_name,
     strict_sanitize_name,
 )
@@ -99,7 +102,7 @@ def test_chat_repository_crud_and_sorting(tmp_path):
     for invalid_name in ("///", "..", ".", "   "):
         ok, msg = repo.rename_chat(c3, invalid_name)
         assert ok is False
-        assert "non è valido" in msg
+        assert "is invalid" in msg
 
     ok, msg = repo.rename_chat("missing_chat", "NewName")
     assert ok is False
@@ -179,12 +182,12 @@ def test_chat_repository_multithreaded_concurrency(tmp_path):
     assert leftover_tmp == []
 
 
-def test_multi_session_isolation(tmp_path):
-    sessions_dir = tmp_path / "sessions"
-    alice_session = SessionRepository(
-        sessions_dir=str(sessions_dir), session_id="alice"
-    )
-    bob_session = SessionRepository(sessions_dir=str(sessions_dir), session_id="bob")
+def test_multi_workspace_isolation(tmp_path):
+    alice_dir = tmp_path / "workspaces" / "alice"
+    bob_dir = tmp_path / "workspaces" / "bob"
+
+    alice_session = SessionRepository(filepath=str(alice_dir / "session.json"))
+    bob_session = SessionRepository(filepath=str(bob_dir / "session.json"))
 
     assert alice_session.filepath != bob_session.filepath
     alice_session.save(SessionStateData(general_context="Alice Context"))
@@ -193,9 +196,8 @@ def test_multi_session_isolation(tmp_path):
     assert alice_session.load().general_context == "Alice Context"
     assert bob_session.load().general_context == "Bob Context"
 
-    chats_dir = tmp_path / "chats"
-    alice_chats = ChatRepository(chats_dir=str(chats_dir), session_id="alice")
-    bob_chats = ChatRepository(chats_dir=str(chats_dir), session_id="bob")
+    alice_chats = ChatRepository(chats_dir=str(alice_dir / "chats"))
+    bob_chats = ChatRepository(chats_dir=str(bob_dir / "chats"))
 
     alice_chats.save_chat("analysis", [{"role": "user", "content": "Alice msg"}])
     bob_chats.save_chat("report", [{"role": "user", "content": "Bob msg"}])
@@ -283,3 +285,23 @@ def test_get_path_lock_normalizes_symlinks_via_realpath(tmp_path):
         pytest.skip("Symlink creation not supported in this environment")
 
     assert get_path_lock(str(symlink)) is get_path_lock(str(target))
+
+
+def test_atomic_write_text_and_read_text_with_fallback(tmp_path):
+    target = tmp_path / "notes.txt"
+    atomic_write_text(str(target), "Contenuto €uro UTF-8")
+    assert target.read_text(encoding="utf-8") == "Contenuto €uro UTF-8"
+
+    cp1252_file = tmp_path / "cp1252.txt"
+    cp1252_file.write_bytes("Regola €uro".encode("cp1252"))
+    assert read_text_with_fallback(str(cp1252_file)) == "Regola €uro"
+
+    corrupt_file = tmp_path / "corrupt.bin"
+    corrupt_file.write_bytes(b"\x81\x8d\x8f\x90\x9d")
+    assert read_text_with_fallback(str(corrupt_file), fallback_errors=None) is None
+    assert (
+        read_text_with_fallback(str(corrupt_file), fallback_errors="replace")
+        is not None
+    )
+    assert read_text_with_fallback(str(tmp_path / "missing.txt")) is None
+    assert decode_text_bytes(b"hello", fallback_errors=None) == "hello"
