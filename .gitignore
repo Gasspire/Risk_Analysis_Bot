@@ -1,11 +1,4 @@
 # Virtual Environments
-# (Rilevato venv creato direttamente nella root del progetto)
-Include/
-Lib/
-Scripts/
-pyvenv.cfg
-share/
-etc/
 venv/
 .venv/
 env/
@@ -22,6 +15,7 @@ dist/
 downloads/
 eggs/
 .eggs/
+.ruff_cache
 *.egg-info/
 .installed.cfg
 *.egg
@@ -29,7 +23,7 @@ eggs/
 # Database vettoriale & file di dati locali / persistenza
 chroma_db/
 knowledge_base/
-!chats/.gitkeep
+workspaces/
 *.sqlite3
 *.db
 session_backup.json
