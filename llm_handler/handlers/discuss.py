@@ -9,9 +9,15 @@ from llm_handler.handlers.common import format_recent_history, invoke_structured
 from llm_handler.handlers.schemas import DiscussModifySchema
 from models import BotStateEnum, EvaluationStatus, SessionStateData, ThreatRecord
 
-_THREAT_STOP_WORDS = {"threat", "attack", "risk", "minaccia", "attacco"}
+_THREAT_STOP_WORDS = {
+    "threat",
+    "attack",
+    "risk",
+    "minaccia",
+    "attacco",
+}  # Parole eliminate nella ricerca di una minaccia, per renderla più specifica
 
-_CLOSE_PHRASES = {
+_CLOSE_PHRASES = {  # Scorciatoia per chiudere la conversazione senza LLM
     "chiudi",
     "chiudi discussione",
     "conferma",

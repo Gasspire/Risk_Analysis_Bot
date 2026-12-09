@@ -1,7 +1,6 @@
 """Centralized configuration and logging setup for Risk Analysis Bot."""
 
 import logging
-import os
 from typing import Optional
 
 from pydantic import AliasChoices, Field, field_validator
@@ -19,35 +18,6 @@ _VALID_LOG_LEVELS: dict[str, int] = {
     "DEBUG": logging.DEBUG,
     "NOTSET": logging.NOTSET,
 }
-
-
-def _resolve_kb_dir(configured_dir: str) -> str:
-    """Resolve the core KB path with automatic fallback between ./documents_rag and ./knowledge_base."""
-    if os.path.exists(configured_dir):
-        return configured_dir
-
-    stripped = configured_dir.strip()
-    normalized = os.path.normpath(stripped) if stripped else ""
-
-    if normalized == os.path.normpath("./documents_rag") and os.path.exists(
-        "./knowledge_base"
-    ):
-        logger.warning(
-            "Configured KB directory '%s' not found; falling back to './knowledge_base'.",
-            configured_dir,
-        )
-        return "./knowledge_base"
-
-    if normalized == os.path.normpath("./knowledge_base") and os.path.exists(
-        "./documents_rag"
-    ):
-        logger.warning(
-            "Configured KB directory '%s' not found; falling back to './documents_rag'.",
-            configured_dir,
-        )
-        return "./documents_rag"
-
-    return configured_dir
 
 
 class Settings(BaseSettings):
@@ -99,9 +69,8 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("LLM_MAX_WORKERS"),
     )
     core_kb_dir: str = Field(
-        default="./documents_rag",
-        validation_alias=AliasChoices("CORE_KB_DIR"),
-        validate_default=True,
+        default="./base_rag_documents",
+        validation_alias=AliasChoices("BASE_RAG_DIR", "CORE_KB_DIR"),
     )
     asset_docs_dir: str = Field(
         default="./system_documents",
@@ -150,12 +119,6 @@ class Settings(BaseSettings):
         if not cleaned.startswith(("http://", "https://")):
             raise ValueError("base_url must start with 'http://' or 'https://'")
         return cleaned
-
-    @field_validator("core_kb_dir")
-    @classmethod
-    def validate_core_kb_dir(cls, value: str) -> str:
-        """Resolve knowledge base path with legacy directory fallback."""
-        return _resolve_kb_dir(value)
 
 
 def get_settings() -> Settings:

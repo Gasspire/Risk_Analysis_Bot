@@ -309,13 +309,13 @@ Output: {
     }
 }
 
-Input: "Analizza la minaccia 'SQL Injection' sul database clienti protetto da WAF"
+Input: "Analyze the threat 'SQL Injection' on the customer database protected by WAF"
 
 Output: {
     "intent": "single_threat_analysis",
     "extracted_entities": {
         "threat_name": "SQL Injection",
-        "affected_assets": "database clienti",
+        "affected_assets": "customer database",
         "security_measures": "WAF"
     }
 }
@@ -368,7 +368,7 @@ Output: {
     }
 }
 
-Input: "Rivaluta solo le minacce con impatto >= 4"
+Input: "Re-evaluate only threats with impact >= 4"
 
 Output: {
     "intent": "reevaluate_filtered",
@@ -400,12 +400,12 @@ Output: {
     }
 }
 
-Input: "Cambia il punteggio di impatto a 3 per 'Furto di credenziali admin'."
+Input: "Change the impact score to 3 for 'Admin credential theft'."
 
 Output: {
     "intent": "discuss_modify",
     "extracted_entities": {
-        "threat_name": "Furto di credenziali admin",
+        "threat_name": "Admin credential theft",
         "target_parameter": "impact",
         "suggested_score": 3
     }
@@ -435,10 +435,10 @@ Output: {
 
 
 INTENT_SYSTEM_PROMPT = """You are an intent classification routing agent for a cybersecurity risk assessment platform.
-Understand analyst inputs written in BOTH English and Italian, and classify the message into EXACTLY one of the allowed intents using the standardized `extracted_entities` keys below:
+Understand the analyst input and classify the message into EXACTLY one of the allowed intents using the standardized `extracted_entities` keys below:
 
 1. 'single_threat_analysis':
-   - Use when the user asks to ANALYZE, EVALUATE, ASSESS, or CHECK a specific new threat from scratch (in English or Italian).
+   - Use when the user asks to ANALYZE, EVALUATE, ASSESS, or CHECK a specific new threat from scratch.
    - Standardized `extracted_entities` keys (include only those present in the input):
      - `threat_name`: string name of the threat
      - `affected_assets`: string listing the target assets
@@ -449,18 +449,18 @@ Understand analyst inputs written in BOTH English and Italian, and classify the 
    - `extracted_entities`: empty object.
 
 3. 'batch_assessment':
-   - Use when the user asks to run, start, re-run, or RE-EVALUATE ALL loaded threats in the assessment report (e.g., "Run evaluation", "Re-evaluate all threats", "Rivaluta tutte le minacce").
+   - Use when the user asks to run, start, re-run, or RE-EVALUATE ALL loaded threats in the assessment report (e.g., "Run evaluation", "Re-evaluate all threats").
    - `extracted_entities`: empty object.
 
 4. 'reevaluate_filtered':
-   - Use when the user wants to filter and re-evaluate a specific SUBSET of threats matching asset keywords or numeric score conditions (e.g., "Re-evaluate only threats affecting servers", "Re-assess threats with risk_factor >= 12", "Rivaluta solo le minacce con impatto >= 4", "Rivaluta solo con impatto > 3").
+   - Use when the user wants to filter and re-evaluate a specific SUBSET of threats matching asset keywords or numeric score conditions (e.g., "Re-evaluate only threats affecting servers", "Re-assess threats with risk_factor >= 12", "Re-evaluate only threats with impact >= 4", "Re-evaluate only with impact > 3").
    - Standardized `extracted_entities` keys:
      - `filter_target`: target field such as `"affected_assets"`, `"threat"`, `"security_measures"`, `"impact"`, `"likelihood"`, or `"risk_factor"`
      - `filter_value`: keyword(s) when filtering by asset, threat, or control name (omit for purely numeric comparisons)
      - `filter_condition`: normalized comparison expression when filtering by score (e.g., `"impact > 3"`, `"impact >= 4"`, `"likelihood <= 2"`, `"risk_factor >= 12"`)
 
 5. 'discuss_modify':
-   - Use when the user wants to discuss, ask explanations about, adjust, or manually override an already evaluated threat (e.g., "Why is likelihood 4 for Ransomware?", "Change impact of Phishing to 2", "Discutiamo la minaccia X").
+   - Use when the user wants to discuss, ask explanations about, adjust, or manually override an already evaluated threat (e.g., "Why is likelihood 4 for Ransomware?", "Change impact of Phishing to 2", "Let's discuss threat X").
    - Standardized `extracted_entities` keys:
      - `threat_name`: string name of the referenced threat (ALWAYS extract when mentioned)
      - `target_parameter`: `"likelihood"` or `"impact"` if specified
@@ -468,7 +468,7 @@ Understand analyst inputs written in BOTH English and Italian, and classify the 
      - `user_rationale`: concise string capturing the analyst's justification if provided
 
 6. 'asset_extract':
-   - Use when the user asks to EXTRACT, LIST, or IDENTIFY protectable assets from system architecture documentation (e.g., "Extract the assets from the documentation", "Estrai gli asset dai documenti").
+   - Use when the user asks to EXTRACT, LIST, or IDENTIFY protectable assets from system architecture documentation (e.g., "Extract the assets from the documentation", "List protectable assets from system docs").
    - `extracted_entities`: empty object.
 
 7. 'unknown':
