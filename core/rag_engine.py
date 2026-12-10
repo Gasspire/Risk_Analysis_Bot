@@ -2,7 +2,7 @@ import hashlib
 import logging
 import os
 import threading
-from typing import Any, Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set
 
 from langchain_chroma import Chroma
 from langchain_community.document_loaders import DirectoryLoader, TextLoader
@@ -18,14 +18,18 @@ from config import (
     LLM_REQUEST_TIMEOUT,
     RAG_SCORE_THRESHOLD,
 )
+from storage.file_utils import (
+    read_text_with_fallback,
+    save_text_documents_confined,
+)
 
 logger = logging.getLogger(__name__)
 
 
 class RAGEngine:
     """
-    Gestore del Vector Store per la Knowledge Base e per i documenti caricati dinamicamente.
-    Completamente slegato da Streamlit o qualsiasi altro framework UI.
+    Vector Store manager for the Knowledge Base and dynamically uploaded documents.
+    Completely decoupled from Streamlit or any other UI framework.
     """
 
     def __init__(
@@ -54,21 +58,19 @@ class RAGEngine:
         source: str,
         chunk_index: int,
         content: str,
-        workspace_id: Optional[str] = None,
     ) -> str:
-        """Calcola un ID deterministico SHA-256 per un chunk di documento."""
+        """Compute a deterministic SHA-256 ID for a document chunk."""
         clean_source = (
             os.path.basename(source.strip()) if source and source.strip() else "unknown"
         )
         if not clean_source:
             clean_source = "unknown"
-        effective_workspace_id = workspace_id or "__core__"
-        payload = f"{effective_workspace_id}::{clean_source}::{chunk_index}::{content.strip()}"
+        payload = f"{clean_source}::{chunk_index}::{content.strip()}"
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     @staticmethod
     def _split_documents_with_indices(docs: List[Document]) -> List[Document]:
-        """Splitta i documenti mantenendo l'indice di chunk relativo a ciascun documento."""
+        """Split documents while preserving the relative chunk_index per document."""
         text_splitter = RecursiveCharacterTextSplitter(
             chunk_size=1000, chunk_overlap=200
         )
@@ -85,8 +87,8 @@ class RAGEngine:
         self, vectorstore: Chroma, splits: List[Document]
     ) -> int:
         """
-        Inserisce i chunk nel vectorstore usando ID deterministici SHA-256,
-        deduplicando eventuali chunk con lo stesso ID all'interno della stessa chiamata.
+        Insert chunks into the vectorstore using deterministic SHA-256 IDs,
+        deduplicating chunks with the same ID within the same call.
         """
         if not splits:
             return 0
@@ -112,16 +114,10 @@ class RAGEngine:
                 chunk_index = source_counters.get(clean_source, 0)
                 source_counters[clean_source] = chunk_index + 1
 
-            ws_id = (
-                str(split.metadata.get("workspace_id") or "__core__")
-                if split.metadata
-                else "__core__"
-            )
             chunk_id = self._compute_chunk_id(
                 source=clean_source,
                 chunk_index=chunk_index,
                 content=split.page_content,
-                workspace_id=ws_id,
             )
             if chunk_id in seen_ids:
                 continue
@@ -155,20 +151,9 @@ class RAGEngine:
     @staticmethod
     def _read_text_with_fallback(file_path: str) -> Optional[str]:
         """Legge un file di testo provando utf-8-sig e poi cp1252."""
-        for encoding in ("utf-8-sig", "cp1252"):
-            try:
-                with open(file_path, "r", encoding=encoding) as handle:
-                    return handle.read()
-            except UnicodeDecodeError:
-                continue
-            except OSError as exc:
-                logger.warning("Failed to read file '%s': %s", file_path, exc)
-                return None
-
-        logger.warning(
-            "Skipping unreadable file '%s': unsupported text encoding.", file_path
+        return read_text_with_fallback(
+            file_path, encodings=("utf-8-sig", "cp1252"), fallback_errors=None
         )
-        return None
 
     def _load_files_resilient(self, extension: str) -> List[Document]:
         """Carica singolarmente i file con una data estensione tollerando file corrotti."""
@@ -183,11 +168,7 @@ class RAGEngine:
                     docs.append(
                         Document(
                             page_content=content,
-                            metadata={
-                                "source": filename,
-                                "scope": "core",
-                                "workspace_id": "__core__",
-                            },
+                            metadata={"source": filename},
                         )
                     )
         return docs
@@ -208,10 +189,6 @@ class RAGEngine:
                     meta = dict(doc.metadata) if doc.metadata else {}
                     raw_src = str(meta.get("source", ""))
                     meta["source"] = os.path.basename(raw_src) if raw_src else "unknown"
-                    raw_src = str(meta.get("source", ""))
-                    meta["source"] = os.path.basename(raw_src) if raw_src else "unknown"
-                    meta["scope"] = "core"
-                    meta["workspace_id"] = "__core__"
                     doc.metadata = meta
                 docs.extend(loaded)
             except Exception as exc:
@@ -225,22 +202,16 @@ class RAGEngine:
         return docs
 
     @staticmethod
-    def _delete_existing_source_chunks(
-        vectorstore: Chroma, source_name: str, workspace_id: str
-    ) -> None:
+    def _delete_existing_source_chunks(vectorstore: Chroma, source_name: str) -> None:
         """Rimuove eventuali chunk obsoleti della stessa sorgente prima del re-upload."""
         if not hasattr(vectorstore, "delete"):
             return
-        where_filter: Dict[str, Any] = {
-            "$and": [{"source": source_name}, {"workspace_id": workspace_id}]
-        }
         try:
-            vectorstore.delete(where=where_filter)
+            vectorstore.delete(where={"source": source_name})
         except Exception as exc:
             logger.debug(
-                "Could not delete stale chunks for source '%s' (workspace '%s'): %s",
+                "Could not delete stale chunks for source '%s': %s",
                 source_name,
-                workspace_id,
                 exc,
             )
 
@@ -285,7 +256,6 @@ class RAGEngine:
     def add_documents_from_texts(
         self,
         text_sources: List[Dict[str, str]],
-        workspace_id: Optional[str] = None,
     ) -> int:
         """
         Aggiunge al vectorstore una lista di testi forniti come dizionari.
@@ -295,9 +265,6 @@ class RAGEngine:
         if not text_sources:
             return 0
 
-        scope = "workspace" if workspace_id else "core"
-        effective_workspace_id = workspace_id or "__core__"
-
         new_docs: List[Document] = []
         sources_to_clean: Set[str] = set()
         for src in text_sources:
@@ -306,11 +273,7 @@ class RAGEngine:
             if content:
                 doc = Document(
                     page_content=content,
-                    metadata={
-                        "source": source_name,
-                        "scope": scope,
-                        "workspace_id": effective_workspace_id,
-                    },
+                    metadata={"source": source_name},
                 )
                 new_docs.append(doc)
                 sources_to_clean.add(source_name)
@@ -322,14 +285,33 @@ class RAGEngine:
             try:
                 vectorstore = self.get_vectorstore()
                 for source_name in sources_to_clean:
-                    self._delete_existing_source_chunks(
-                        vectorstore, source_name, effective_workspace_id
-                    )
+                    self._delete_existing_source_chunks(vectorstore, source_name)
                 splits = self._split_documents_with_indices(new_docs)
                 return self._add_splits_idempotent(vectorstore, splits)
             except Exception as exc:
                 logger.error("Failed to add documents to vectorstore: %s", exc)
                 return 0
+
+    @staticmethod
+    def save_source_documents(
+        rag_docs_dir: str,
+        text_sources: List[Dict[str, str]],
+    ) -> int:
+        """Persist source documents safely inside rag_docs_dir."""
+        return save_text_documents_confined(
+            target_dir=rag_docs_dir,
+            text_sources=text_sources,
+        )
+
+    def add_and_persist_documents(
+        self,
+        text_sources: List[Dict[str, str]],
+    ) -> int:
+        """Index text sources into the vectorstore and persist them only when indexing succeeds."""
+        added = self.add_documents_from_texts(text_sources)
+        if added > 0 and self.core_kb_dir:
+            self.save_source_documents(self.core_kb_dir, text_sources)
+        return added
 
     def retrieve_context(
         self,
@@ -337,7 +319,6 @@ class RAGEngine:
         k: int = 3,
         score_threshold: Optional[float] = None,
         include_sources: bool = True,
-        workspace_id: Optional[str] = None,
     ) -> str:
         """Esegue la ricerca di similarità sul vectorstore e formatta il testo estratto."""
         if not query or not query.strip():
@@ -345,11 +326,6 @@ class RAGEngine:
 
         effective_threshold = (
             score_threshold if score_threshold is not None else self.score_threshold
-        )
-        where_filter: Optional[Dict[str, Any]] = (
-            {"$or": [{"workspace_id": "__core__"}, {"workspace_id": workspace_id}]}
-            if workspace_id
-            else None
         )
 
         with self._lock:
@@ -360,26 +336,9 @@ class RAGEngine:
                 if effective_threshold is not None and hasattr(
                     vectorstore, "similarity_search_with_relevance_scores"
                 ):
-                    if where_filter is not None:
-                        try:
-                            scored_docs = (
-                                vectorstore.similarity_search_with_relevance_scores(
-                                    query, k=k, filter=where_filter
-                                )
-                            )
-                        except TypeError:
-                            scored_docs = (
-                                vectorstore.similarity_search_with_relevance_scores(
-                                    query, k=k
-                                )
-                            )
-                    else:
-                        scored_docs = (
-                            vectorstore.similarity_search_with_relevance_scores(
-                                query, k=k
-                            )
-                        )
-
+                    scored_docs = vectorstore.similarity_search_with_relevance_scores(
+                        query, k=k
+                    )
                     if isinstance(scored_docs, list):
                         retrieved_docs = [
                             doc
@@ -388,18 +347,8 @@ class RAGEngine:
                         ]
 
                 if retrieved_docs is None:
-                    if where_filter is not None:
-                        try:
-                            retriever = vectorstore.as_retriever(
-                                search_kwargs={"k": k, "filter": where_filter}
-                            )
-                            retrieved_docs = retriever.invoke(query)
-                        except TypeError:
-                            retriever = vectorstore.as_retriever(search_kwargs={"k": k})
-                            retrieved_docs = retriever.invoke(query)
-                    else:
-                        retriever = vectorstore.as_retriever(search_kwargs={"k": k})
-                        retrieved_docs = retriever.invoke(query)
+                    retriever = vectorstore.as_retriever(search_kwargs={"k": k})
+                    retrieved_docs = retriever.invoke(query)
 
                 if not retrieved_docs:
                     return "No additional context available."
@@ -425,28 +374,12 @@ class RAGEngine:
                 )
                 return "No additional context available."
 
-    def list_sources(self, workspace_id: Optional[str] = None) -> List[str]:
+    def list_sources(self) -> List[str]:
         """Restituisce l'elenco ordinato dei nomi file unici indicizzati nel vectorstore."""
-        where_filter: Optional[Dict[str, Any]] = (
-            {"$or": [{"workspace_id": "__core__"}, {"workspace_id": workspace_id}]}
-            if workspace_id
-            else None
-        )
-
         with self._lock:
             try:
                 vectorstore = self.get_vectorstore()
-                filter_in_python = False
-                if where_filter is not None:
-                    try:
-                        data = vectorstore.get(
-                            where=where_filter, include=["metadatas"]
-                        )
-                    except TypeError:
-                        data = vectorstore.get(include=["metadatas"])
-                        filter_in_python = True
-                else:
-                    data = vectorstore.get(include=["metadatas"])
+                data = vectorstore.get(include=["metadatas"])
 
                 metadatas = data.get("metadatas") if isinstance(data, dict) else None
                 if not metadatas:
@@ -455,10 +388,6 @@ class RAGEngine:
                 sources: Set[str] = set()
                 for meta in metadatas:
                     if isinstance(meta, dict):
-                        if filter_in_python and workspace_id:
-                            meta_ws = meta.get("workspace_id")
-                            if meta_ws not in ("__core__", workspace_id):
-                                continue
                         src = meta.get("source")
                         if src and str(src).strip():
                             basename = os.path.basename(str(src).strip())

@@ -1,16 +1,21 @@
-from unittest.mock import MagicMock, patch
-from models import SessionStateData, BotStateEnum, IntentOutput, IntentType
+from unittest.mock import MagicMock
+
 from llm_handler.executor import (
-    is_cancel_command,
-    cancel_active_flow,
     RiskAgentExecutor,
+    build_default_executor,
+    cancel_active_flow,
+    is_cancel_command,
 )
+from llm_handler.handlers import IntentHandler, IntentRequest
+from models import BotStateEnum, IntentOutput, IntentType, SessionStateData
 
 
 def test_is_cancel_command():
-    assert is_cancel_command("annulla") is True
+    assert is_cancel_command("cancel") is True
     assert is_cancel_command(" /Cancel! ") is True
     assert is_cancel_command("never mind.") is True
+    assert is_cancel_command("abort") is True
+    assert is_cancel_command("annulla") is False
     assert is_cancel_command("analyze threat alpha") is False
 
 
@@ -45,75 +50,77 @@ def test_cancel_active_flow(sample_threat_factory):
     assert msg_idle == "Operation cancelled."
 
 
-@patch(
-    "llm_handler.executor.handle_asset_extract",
-    return_value=("assets ok", SessionStateData()),
-)
-@patch(
-    "llm_handler.executor.handle_discuss_modify",
-    return_value=("discuss ok", SessionStateData()),
-)
-@patch(
-    "llm_handler.executor.handle_reevaluate_filtered",
-    return_value=("reeval ok", SessionStateData()),
-)
-@patch(
-    "llm_handler.executor.handle_batch_assessment",
-    return_value=("batch ok", SessionStateData()),
-)
-@patch(
-    "llm_handler.executor.handle_rag_info", return_value=("rag ok", SessionStateData())
-)
-@patch(
-    "llm_handler.executor.handle_single_threat_analysis",
-    return_value=("single ok", SessionStateData()),
-)
-def test_executor_routing_and_overrides(
-    mock_single,
-    mock_rag,
-    mock_batch,
-    mock_reeval,
-    mock_discuss,
-    mock_asset,
-    mock_rag_engine,
-):
+def test_session_state_active_intent():
+    assert SessionStateData().active_intent() is None
+    assert (
+        SessionStateData(pending_threat={"threat": "T1"}).active_intent()
+        == IntentType.SINGLE_THREAT_ANALYSIS
+    )
+    assert (
+        SessionStateData(
+            bot_state=BotStateEnum.AWAITING_THREAT_CONFIRMATION
+        ).active_intent()
+        == IntentType.SINGLE_THREAT_ANALYSIS
+    )
+    assert (
+        SessionStateData(active_threat_id="t1").active_intent()
+        == IntentType.DISCUSS_MODIFY
+    )
+    assert (
+        SessionStateData(
+            bot_state=BotStateEnum.AWAITING_THREAT_SELECTION
+        ).active_intent()
+        == IntentType.DISCUSS_MODIFY
+    )
+
+
+def test_executor_registry_routing_and_overrides():
     factory = MagicMock()
     intent_chain = MagicMock()
     factory.get_intent_chain.return_value = intent_chain
-    analyzer = MagicMock()
-    extractor = MagicMock()
 
-    executor = RiskAgentExecutor(
-        factory, mock_rag_engine, analyzer, asset_extractor=extractor
-    )
+    mock_handlers = {}
+    for intent_type in (
+        IntentType.SINGLE_THREAT_ANALYSIS,
+        IntentType.RAG_INFO,
+        IntentType.BATCH_ASSESSMENT,
+        IntentType.REEVALUATE_FILTERED,
+        IntentType.DISCUSS_MODIFY,
+        IntentType.ASSET_EXTRACT,
+    ):
+        handler = MagicMock(spec=IntentHandler)
+        handler.handle.side_effect = lambda req, label=intent_type.value: (
+            f"{label} ok",
+            req.state,
+        )
+        mock_handlers[intent_type] = handler
+
+    executor = RiskAgentExecutor(chain_factory=factory, handlers=mock_handlers)
 
     state_pending = SessionStateData(pending_threat={"threat": "Threat Alpha"})
-    out, st = executor.process_message("annulla", state_pending)
+    out, st = executor.process_message("cancel", state_pending)
     assert "cancelled" in out.lower()
     assert len(st.chat_history) == 2
 
-    cases = [
-        (IntentType.SINGLE_THREAT_ANALYSIS, "single ok", mock_single),
-        (IntentType.RAG_INFO, "rag ok", mock_rag),
-        (IntentType.BATCH_ASSESSMENT, "batch ok", mock_batch),
-        (IntentType.REEVALUATE_FILTERED, "reeval ok", mock_reeval),
-        (IntentType.DISCUSS_MODIFY, "discuss ok", mock_discuss),
-        (IntentType.ASSET_EXTRACT, "assets ok", mock_asset),
-    ]
-    for intent_type, expected_text, mock_fn in cases:
+    for intent_type, handler in mock_handlers.items():
         intent_chain.invoke.return_value = IntentOutput(
-            intent=intent_type, extracted_entities={}
+            intent=intent_type, extracted_entities={"k": "v"}
         )
         out, st = executor.process_message("test input", SessionStateData())
-        assert out == expected_text
-        assert mock_fn.called
+        assert out == f"{intent_type.value} ok"
+        handler.handle.assert_called_once()
+        req = handler.handle.call_args.args[0]
+        assert isinstance(req, IntentRequest)
+        assert req.user_input == "test input"
+        assert req.entities == {"k": "v"}
         assert len(st.chat_history) == 2
 
+    # Unknown / router failure falls back to generic English message
     intent_chain.invoke.side_effect = RuntimeError("Router failure")
     out_unk, _ = executor.process_message("???", SessionStateData())
     assert "Intent not recognized" in out_unk
 
-    # Cortocircuito router: quando lo stato è bloccato intent_chain.invoke NON viene chiamata
+    # Router short-circuit: when state has an active flow, intent_chain.invoke is NOT called
     intent_chain.invoke.reset_mock()
     intent_chain.invoke.side_effect = None
     intent_chain.invoke.return_value = IntentOutput(intent=IntentType.RAG_INFO)
@@ -122,11 +129,11 @@ def test_executor_routing_and_overrides(
         "Service A and Control A",
         SessionStateData(pending_threat={"threat": "Threat Alpha"}),
     )
-    assert out_p == "single ok"
+    assert out_p == f"{IntentType.SINGLE_THREAT_ANALYSIS.value} ok"
     intent_chain.invoke.assert_not_called()
 
     out_confirm, _ = executor.process_message(
-        "conferma",
+        "confirm",
         SessionStateData(
             bot_state=BotStateEnum.AWAITING_THREAT_CONFIRMATION,
             pending_threat={
@@ -136,7 +143,7 @@ def test_executor_routing_and_overrides(
             },
         ),
     )
-    assert out_confirm == "single ok"
+    assert out_confirm == f"{IntentType.SINGLE_THREAT_ANALYSIS.value} ok"
     intent_chain.invoke.assert_not_called()
 
     out_cancel_confirm, st_cancel_confirm = executor.process_message(
@@ -158,7 +165,7 @@ def test_executor_routing_and_overrides(
     out_d, _ = executor.process_message(
         "Change score", SessionStateData(active_threat_id="t1")
     )
-    assert out_d == "discuss ok"
+    assert out_d == f"{IntentType.DISCUSS_MODIFY.value} ok"
     intent_chain.invoke.assert_not_called()
 
     out_sel, _ = executor.process_message(
@@ -168,5 +175,40 @@ def test_executor_routing_and_overrides(
             pending_discussion_candidates=["t1", "t2"],
         ),
     )
-    assert out_sel == "discuss ok"
+    assert out_sel == f"{IntentType.DISCUSS_MODIFY.value} ok"
     intent_chain.invoke.assert_not_called()
+
+
+def test_build_default_executor_wires_registry_and_supports_registration(
+    mock_rag_engine,
+):
+    factory = MagicMock()
+    analyzer = MagicMock()
+    extractor = MagicMock()
+
+    executor = build_default_executor(
+        chain_factory=factory,
+        rag_engine=mock_rag_engine,
+        risk_analyzer=analyzer,
+        asset_extractor=extractor,
+    )
+    for intent_type in (
+        IntentType.SINGLE_THREAT_ANALYSIS,
+        IntentType.RAG_INFO,
+        IntentType.BATCH_ASSESSMENT,
+        IntentType.REEVALUATE_FILTERED,
+        IntentType.DISCUSS_MODIFY,
+        IntentType.ASSET_EXTRACT,
+    ):
+        assert isinstance(executor._handlers[intent_type], IntentHandler)
+
+    # Custom handler registration works without modifying RiskAgentExecutor
+    custom_handler = MagicMock(spec=IntentHandler)
+    custom_handler.handle.return_value = ("custom ok", SessionStateData())
+    executor.register_handler(IntentType.UNKNOWN, custom_handler)
+    factory.get_intent_chain.return_value.invoke.return_value = IntentOutput(
+        intent=IntentType.UNKNOWN
+    )
+    out, _ = executor.process_message("custom", SessionStateData())
+    assert out == "custom ok"
+    custom_handler.handle.assert_called_once()

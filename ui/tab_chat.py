@@ -1,11 +1,15 @@
 """Chat tab component: interactive Risk Assessment Copilot conversation view."""
 
 import logging
-from typing import Any
 
 import streamlit as st
 
 from models import SessionStateData
+from protocols import (
+    AgentExecutorProtocol,
+    ChatStoreProtocol,
+    SessionStoreProtocol,
+)
 from ui.helpers import clear_report_widget_keys, refresh_conversational_context
 
 logger = logging.getLogger(__name__)
@@ -13,9 +17,9 @@ logger = logging.getLogger(__name__)
 
 def render_chat_tab(
     state: SessionStateData,
-    repository: Any,
-    chat_repository: Any,
-    agent_executor: Any,
+    repository: SessionStoreProtocol,
+    chat_repository: ChatStoreProtocol,
+    agent_executor: AgentExecutorProtocol,
 ) -> None:
     """Render the conversational assistant tab."""
     col_info1, col_info2 = st.columns([8, 2])

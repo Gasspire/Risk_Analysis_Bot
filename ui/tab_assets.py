@@ -1,16 +1,16 @@
 """Assets tab component: dual-mode asset extraction, exports, and manual inventory management."""
 
 import logging
-from typing import Any, Dict
+from typing import Dict
 
 import streamlit as st
 
 from models import ExtractedAssetRecord, SessionStateData
+from protocols import AssetExtractionServiceProtocol, SessionStoreProtocol
 from ui.helpers import (
     export_assets_to_csv,
     export_assets_to_json,
     merge_extracted_assets,
-    supports_kwarg,
 )
 
 logger = logging.getLogger(__name__)
@@ -23,8 +23,8 @@ _EXTRACTION_MODE_LABELS: Dict[str, str] = {
 
 def render_assets_tab(
     state: SessionStateData,
-    repository: Any,
-    asset_extractor: Any,
+    repository: SessionStoreProtocol,
+    asset_extractor: AssetExtractionServiceProtocol,
 ) -> None:
     """Render the extracted assets inventory and extraction controls tab."""
     st.subheader("Lista Globale degli Asset Estratti")
@@ -32,26 +32,23 @@ def render_assets_tab(
     if flash_success:
         st.success(flash_success)
 
-    mode_supported = supports_kwarg(asset_extractor.extract_assets_pipeline, "mode")
     mode_options = ["contextual", "clustering"]
     current_mode = (
         state.asset_extraction_mode
         if state.asset_extraction_mode in mode_options
         else "contextual"
     )
-    selected_mode = current_mode
-    if mode_supported:
-        selected_mode = st.radio(
-            "Modalità di Estrazione Asset:",
-            options=mode_options,
-            index=mode_options.index(current_mode),
-            format_func=lambda m: _EXTRACTION_MODE_LABELS.get(m, m),
-            horizontal=True,
-            key="asset_extraction_mode_selector",
-        )
-        if selected_mode != state.asset_extraction_mode:
-            state.asset_extraction_mode = selected_mode  # type: ignore[assignment]
-            repository.save(state)
+    selected_mode = st.radio(
+        "Modalità di Estrazione Asset:",
+        options=mode_options,
+        index=mode_options.index(current_mode),
+        format_func=lambda m: _EXTRACTION_MODE_LABELS.get(m, m),
+        horizontal=True,
+        key="asset_extraction_mode_selector",
+    )
+    if selected_mode != state.asset_extraction_mode:
+        state.asset_extraction_mode = selected_mode  # type: ignore[assignment]
+        repository.save(state)
 
     col_act1, col_act2, col_act3, col_act4 = st.columns([4, 2, 2, 2])
     with col_act1:
@@ -63,18 +60,12 @@ def render_assets_tab(
             )
             with st.spinner(spinner_label):
                 try:
-                    has_docs = bool(
-                        hasattr(asset_extractor, "list_documents")
-                        and asset_extractor.list_documents()
+                    has_docs = bool(asset_extractor.list_documents())
+                    res = asset_extractor.extract_assets_pipeline(
+                        extra_text="" if has_docs else state.general_context,
+                        general_context=state.general_context,
+                        mode=selected_mode,
                     )
-                    kwargs: Dict[str, Any] = {
-                        "extra_text": "" if has_docs else state.general_context,
-                        "general_context": state.general_context,
-                    }
-                    if mode_supported:
-                        kwargs["mode"] = selected_mode
-
-                    res = asset_extractor.extract_assets_pipeline(**kwargs)
                     if res.described_assets:
                         merged_assets, added_count = merge_extracted_assets(
                             state.extracted_assets, res.described_assets

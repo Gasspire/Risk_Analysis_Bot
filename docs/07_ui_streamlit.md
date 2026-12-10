@@ -86,7 +86,7 @@ def decode_uploaded_text(raw_bytes: bytes) -> str
   1. Tenta in ordine sequenziale la decodifica con `("utf-8-sig", "utf-8", "cp1252", "latin-1")`.
   2. L'uso prioritario di `utf-8-sig` rimuove automaticamente eventuali BOM UTF-8.
   3. Nel caso limite in cui tutte le decodifiche strette sollevassero `UnicodeDecodeError`, esegue il fallback `raw_bytes.decode("latin-1", errors="replace")` (garantendo l'assenza di eccezioni).
-- **Chiamanti:** [`ui/sidebar.py`](../ui/sidebar.py) durante il salvataggio dei documenti di sistema (`_render_system_documents_manager`) e il caricamento dei documenti RAG (`render_sidebar`).
+- **Chiamanti:** [`ui/sidebar.py`](../ui/sidebar.py) durante il salvataggio dei documenti di sistema (`_render_system_documents_manager`) e il caricamento dei documenti RAG (`_render_rag_manager`).
 
 ---
 
@@ -108,21 +108,16 @@ def sanitize_workspace_id(raw_id: Optional[str]) -> Optional[str]
 
 ---
 
-### `clear_report_widget_keys`
+### `clear_report_widget_keys` e `reset_workspace_ui_state`
 
 ```python
 def clear_report_widget_keys(session_state: MutableMapping[str, Any]) -> None
+def reset_workspace_ui_state(session_state: MutableMapping[str, Any]) -> None
 ```
 
-- **Parametri:**
-  - `session_state` (`MutableMapping[str, Any]`): mappa mutabile dello stato UI (tipicamente `st.session_state`).
-- **Valore di ritorno:** `None`.
-- **Comportamento interno:**
-  1. Itera su una copia delle chiavi (`list(session_state.keys())`) per evitare mutazioni durante l'iterazione.
-  2. Seleziona tutte le chiavi di tipo `str` che iniziano con `"l_"` o `"i_"` (usate dai widget `st.number_input` nel tab Report per `likelihood` e `impact` di ciascun `ThreatRecord.id`).
-  3. Rimuove ogni chiave corrispondente con `session_state.pop(key, None)`.
-- **Motivazione:** in Streamlit, se una chiave di widget rimane popolata in `st.session_state`, il suo valore precedente sovrascrive il parametro `value=` al render successivo; pulire `l_*` e `i_*` dopo modifiche chat, import JSON, cambio workspace o batch evaluation forza il widget a riflettere i nuovi punteggi presenti in `SessionStateData`.
-- **Chiamanti:** [`app.py`](../app.py), [`ui/sidebar.py`](../ui/sidebar.py), [`ui/tab_chat.py`](../ui/tab_chat.py), [`ui/tab_report.py`](../ui/tab_report.py).
+- `clear_report_widget_keys`: rimuove da `session_state` le chiavi `l_*` e `i_*` dei widget `st.number_input` del tab Report.
+- `reset_workspace_ui_state`: invoca `clear_report_widget_keys(session_state)` e azzera le chiavi UI attive del workspace elencate in `_WORKSPACE_UI_KEYS` (`"asset_extraction_mode_selector"`, `"chat_select_box"`, `"rename_chat_title_input"`, `"new_chat_name_input"`, `"manual_new_asset_input"`, `"manual_new_asset_desc"`, `"ollama_health"`, `"current_chat"`).
+- **Chiamanti:** [`app.py`](../app.py) (cambio workspace via `reset_workspace_ui_state`), [`ui/sidebar.py`](../ui/sidebar.py), [`ui/tab_chat.py`](../ui/tab_chat.py), [`ui/tab_report.py`](../ui/tab_report.py).
 
 ---
 
@@ -169,9 +164,9 @@ def parse_and_validate_threats_json(
        - `"threat"`: `item.get("threat", "")` (se vuoto fallirà la validazione `NonEmptyStr` di `ThreatRecord`).
        - `"affected_assets"`: presente in `item` oppure `"N/D"`.
        - `"security_measures"`: presente in `item` oppure `"N/D"`.
-       - `"preventive_measures"` / `"mitigative_measures"`: valore se non `None`, altrimenti `"Non ancora classificate"`.
+       - `"preventive_measures"` / `"mitigative_measures"`: valore se non `None`, altrimenti `DEFAULT_UNCLASSIFIED_MEASURES` (`"Not yet classified"`).
        - `"likelihood"`, `"impact"`, `"risk_factor"`: valore se non `None`, altrimenti `1`.
-       - `"likelihood_reasoning"`, `"impact_reasoning"`: valore se non `None`, altrimenti `"Da valutare."`.
+       - `"likelihood_reasoning"`, `"impact_reasoning"`: valore se non `None`, altrimenti `DEFAULT_PENDING_REASONING` (`"Pending evaluation."`).
        - Campi opzionali `"status"` (se non `None`) ed `"error_message"` (se presente in `item`).
      - **Validazione Pydantic:** chiama `ThreatRecord.model_validate(payload)` (che applica anche `_sync_risk_factor` garantendo `risk_factor == likelihood * impact`). In caso di `ValidationError`, `TypeError` o `ValueError`, isola l'errore in `errors` e non blocca i record validi rimanenti.
 - **Chiamanti:** [`ui/sidebar.py`](../ui/sidebar.py) (`_render_threats_importer`).
@@ -191,13 +186,8 @@ def merge_extracted_assets(
   - `existing` (`List[ExtractedAssetRecord]`): lista attuale degli asset nello stato di sessione.
   - `new_items` (`List[ExtractedAssetRecord]`): nuovi asset estratti da unire.
 - **Valore di ritorno:** `Tuple[List[ExtractedAssetRecord], int]` — nuova lista unificata (`merged`) e conteggio dei soli nuovi asset aggiunti (`added_count`).
-- **Comportamento interno:**
-  1. Clona i record esistenti tramite `asset.model_copy()` per evitare mutazioni indesiderate in caso di annullamento/errore e costruisce `existing_map` indicizzata per `asset.name.strip().lower()`.
-  2. Per ciascun `item` in `new_items`:
-     - Normalizza `key = item.name.strip().lower()`; se vuota, salta l'elemento.
-     - Se `key` non è in `existing_map`, aggiunge `item.model_copy()` a `merged`, lo registra in `existing_map` e incrementa `added_count`.
-     - Se `key` esiste già, verifica se la descrizione attuale è vuota o uguale al placeholder `"Descrizione non disponibile."` e se la nuova descrizione non è vuota né uguale al placeholder; in tal caso arricchisce la descrizione esistente in-place sull'elemento clonato (senza incrementare `added_count`).
-- **Chiamanti:** [`ui/tab_assets.py`](../ui/tab_assets.py) (`render_assets_tab`). *(Nota: l'handler chat `handle_asset_extract` in [`llm_handler/handlers/asset_extract.py`](../llm_handler/handlers/asset_extract.py) esegue una logica analoga direttamente su `state.extracted_assets`.)*
+- **Comportamento interno:** delega direttamente a `merge_asset_records(existing, new_items)` ([`core/asset_extraction/deduplicator.py`](../core/asset_extraction/deduplicator.py)), che clona i record, unisce gli asset case-insensitively ed arricchisce eventuali descrizioni segnaposto (`_PLACEHOLDER_DESCRIPTIONS`, inclusa `DEFAULT_UNAVAILABLE_DESCRIPTION`).
+- **Chiamanti:** [`ui/tab_assets.py`](../ui/tab_assets.py) (`render_assets_tab`); anche `handle_asset_extract` ([`llm_handler/handlers/asset_extract.py`](../llm_handler/handlers/asset_extract.py)) invoca direttamente `merge_asset_records`.
 
 ---
 
@@ -289,7 +279,7 @@ def supports_kwarg(callable_obj: Any, param_name: str) -> bool
   - `param_name` (`str`): nome del parametro keyword ricercato.
 - **Valore di ritorno:** `bool` — `True` se `callable_obj` accetta esplicitamente `param_name` oppure dichiara un parametro `**kwargs` (`inspect.Parameter.VAR_KEYWORD`); `False` altrimenti (anche se `inspect.signature` solleva `TypeError` o `ValueError`).
 - **Scopo:** garantisce retrocompatibilità verso eventuali mock o implementazioni alternative nei test/estensioni senza rompere la firma delle chiamate UI.
-- **Chiamanti:** [`ui/tab_report.py`](../ui/tab_report.py) (verifica `"progress_callback"` su `risk_analyzer.evaluate_list_of_threats`) e [`ui/tab_assets.py`](../ui/tab_assets.py) (verifica `"mode"` su `asset_extractor.extract_assets_pipeline`).
+- **Chiamanti:** utility pure-Python mantenuta in `ui/helpers.py` / `ui/__init__.py` (con l'introduzione dei `Protocol`, `tab_report.py` e `tab_assets.py` invocano direttamente `evaluate_list_of_threats(..., progress_callback=...)` ed `extract_assets_pipeline(..., mode=...)`).
 
 ---
 
@@ -342,7 +332,31 @@ def save_workspace_rag_documents(
      - Se l'estensione non è `.txt` o `.md` (case-insensitive), aggiunge `.txt`.
      - Verifica path confinement tramite `os.path.realpath` e `os.path.commonpath`: se `target_real` esce da `base_real` o coincide con `base_real`, salta.
      - Se `content` non è vuoto, scrive il file in UTF-8 e incrementa `saved`.
-- **Chiamanti:** [`ui/sidebar.py`](../ui/sidebar.py) (`render_sidebar`) quando l'utente aggiorna il contesto RAG in un workspace attivo.
+- **Comportamento interno:** wrapper retrocompatibile che delega a `RAGEngine.save_source_documents(rag_docs_dir, text_sources)`.
+- **Chiamanti:** test unitari retrocompatibili (la UI chiama direttamente `rag_engine.add_and_persist_documents`).
+
+---
+
+### `seed_workspace_rag_documents`
+
+```python
+def seed_workspace_rag_documents(
+    rag_docs_dir: str,
+    chroma_dir: str,
+    base_rag_dir: str,
+) -> int
+```
+
+- **Parametri:**
+  - `rag_docs_dir` (`str`): directory `documents_rag` del workspace attivo.
+  - `chroma_dir` (`str`): directory `chroma_db` del workspace attivo.
+  - `base_rag_dir` (`str`): directory sorgente dei documenti RAG base (`BASE_RAG_DIR` / `config.CORE_KB_DIR`).
+- **Valore di ritorno:** `int` — numero di file `.txt`/`.md` copiati nel nuovo workspace.
+- **Comportamento interno:**
+  1. Se `rag_docs_dir` o `chroma_dir` esistono già su disco, restituisce `0` (non ripopola mai workspace esistenti).
+  2. Se `base_rag_dir` non esiste o non è una directory, restituisce `0`.
+  3. Crea `rag_docs_dir` e copia in ordine alfabetico i file `.txt`/`.md` presenti in `base_rag_dir` verificando che il percorso di destinazione resti confinato dentro `rag_docs_dir`.
+- **Chiamanti:** [`app.py`](../app.py) (`get_workspace_services`) prima di istanziare `RAGEngine`.
 
 ---
 
@@ -381,31 +395,31 @@ def save_workspace_rag_documents(
 5. **`_render_system_documents_manager(asset_extractor) -> None`**
    - Uploader multiplo per file `.txt` e `.md` (`"Carica documenti di sistema per Estrazione Asset"`).
    - Al click su `"Salva Documenti Sistema"`, decodifica ogni file con `decode_uploaded_text` e invoca `asset_extractor.save_uploaded_documents(sys_sources)` (salvataggio atomico in `system_documents/` del workspace).
-   - Elenca i file restituiti da `asset_extractor.list_documents()`. Se `asset_extractor` espone `delete_document`, renderizza un expander `"Documenti sistema attivi (N)"` con un pulsante `"X"` per ciascun file (`key=f"del_sys_doc_{idx}_{doc_name}"`) che chiama `asset_extractor.delete_document(doc_name)` e `st.rerun()`.
+   - Elenca i file restituiti da `asset_extractor.list_documents()` e renderizza un expander `"Documenti sistema attivi (N)"` con un pulsante `"X"` per ciascun file (`key=f"del_sys_doc_{idx}_{doc_name}"`) che chiama `asset_extractor.delete_document(doc_name)` e `st.rerun()`.
 
-#### Funzione Pubblica `render_sidebar`
+#### Funzione Pubblica `render_sidebar` e Sotto-Componenti Coesi
 
 ```python
 def render_sidebar(
     state: SessionStateData,
-    repository: Any,
-    chat_repository: Any,
-    rag_engine: Any,
-    asset_extractor: Any,
+    repository: SessionStoreProtocol,
+    chat_repository: ChatStoreProtocol,
+    rag_engine: KnowledgeBaseProtocol,
+    asset_extractor: SystemDocumentStoreProtocol,
     available_chats: List[str],
     workspace_id: Optional[str] = None,
 ) -> None
 ```
 
-Oltre a orchestrare i 5 sotto-componenti sopra descritti, gestisce direttamente:
-- **Contesto Generale:** `st.text_area("Contesto Generale:", value=state.general_context, height=150)` — salva automaticamente `state` tramite `repository.save(state)` ad ogni modifica.
-- **Upload Documenti RAG (`.txt`, `.md`) + `"Aggiorna Contesto RAG"`:**
-  1. Decodifica i file caricati con `decode_uploaded_text`.
-  2. Indicizza i testi nel vector store del workspace chiamando `rag_engine.add_documents_from_texts(text_sources)`.
-  3. Se `workspace_id` è presente, persiste anche i file sorgente nella cartella `documents_rag` del workspace (`ws_paths["rag_documents_dir"]`) tramite `save_workspace_rag_documents(rag_docs_dir, text_sources)`, garantendo che i documenti restino disponibili su disco anche in caso di ricostruzione dell'indice.
-  4. Se `rag_engine` implementa `list_sources()`, mostra l'expander `"Fonti RAG attive (N)"`.
-- **Regole di Valutazione:** due `st.text_area` per `state.custom_rules_likelihood` e `state.custom_rules_impact` con salvataggio automatico su variazione.
-- **Parametri Calcolo LLM:** `st.number_input` (`min_value=1`, `max_value=10`) legato a `state.num_iterations`, con salvataggio automatico su variazione.
+`render_sidebar` orchestra i sotto-componenti coesi della sidebar:
+- **`_render_ollama_status`**, **`_render_workspace_info`**, **`_render_chat_sessions`**
+- **`_render_assessment_setup(state, repository, rag_engine, asset_extractor)`:** renderizza Contesto Generale (con `repository.save`), `_render_threats_importer`, `_render_rag_manager` e `_render_system_documents_manager`.
+- **`_render_rag_manager(rag_engine)`:**
+  1. Decodifica i file `.txt`/`.md` caricati con `decode_uploaded_text`.
+  2. Chiama `rag_engine.add_and_persist_documents(text_sources)`, delegando a `RAGEngine` sia l'indicizzazione sia la persistenza su disco in `documents_rag` (nessun I/O diretto su filesystem in `ui/sidebar.py`).
+  3. Mostra l'expander `"Fonti RAG attive (N)"` con i risultati di `rag_engine.list_sources()`.
+- **`_render_evaluation_rules(state, repository)`:** due `st.text_area` per `state.custom_rules_likelihood` e `state.custom_rules_impact` con salvataggio automatico.
+- **`_render_llm_parameters(state, repository)`:** `st.number_input` (`min_value=1`, `max_value=10`) legato a `state.num_iterations`, con salvataggio automatico.
 
 ---
 
@@ -414,9 +428,9 @@ Oltre a orchestrare i 5 sotto-componenti sopra descritti, gestisce direttamente:
 ```python
 def render_chat_tab(
     state: SessionStateData,
-    repository: Any,
-    chat_repository: Any,
-    agent_executor: Any,
+    repository: SessionStoreProtocol,
+    chat_repository: ChatStoreProtocol,
+    agent_executor: AgentExecutorProtocol,
 ) -> None
 ```
 
@@ -437,31 +451,20 @@ def render_chat_tab(
 
 ### `ui/tab_report.py` — Tab Report Minacce, Batch Evaluation ed Override Manuale
 
-#### `_is_error_record`
-
-```python
-def _is_error_record(record: ThreatRecord) -> bool
-```
-
-- **Parametri:** `record` (`ThreatRecord`).
-- **Valore di ritorno:** `bool` — `True` se `record.status` (estratto come `.value` se Enum o stringa) corrisponde case-insensitively a `"ERROR"`, `False` altrimenti.
-
 #### `_run_batch_evaluation`
 
 ```python
 def _run_batch_evaluation(
     state: SessionStateData,
-    repository: Any,
-    risk_analyzer: Any,
+    repository: SessionStoreProtocol,
+    risk_analyzer: RiskAnalyzerProtocol,
 ) -> None
 ```
 
 - **Comportamento interno:**
   1. Istanzia una barra di avanzamento `st.progress(0.0)` e un segnaposto `status_text = st.empty()`.
   2. Definisce la callback `_on_progress(done, total_count, record)` che calcola il rapporto clampato in `[0.0, 1.0]`, aggiorna la progress bar e stampa `"Valutazione {done}/{total_count}: {record.threat}"`.
-  3. Verifica con `supports_kwarg(risk_analyzer.evaluate_list_of_threats, "progress_callback")` se l'analizzatore supporta l'aggiornamento progressivo:
-     - **Percorso standard:** chiama `risk_analyzer.evaluate_list_of_threats(..., progress_callback=_on_progress)`.
-     - **Percorso fallback:** itera manualmente su `state.assessment_results` invocando `risk_analyzer.evaluate_single_threat(...)` per ogni record e chiamando `_on_progress(idx + 1, total, evaluated)`.
+  3. Invoca direttamente `risk_analyzer.evaluate_list_of_threats(..., progress_callback=_on_progress)` (garantito da `RiskAnalyzerProtocol`).
   4. Persiste `state` con `repository.save(state)`, invalida le chiavi widget tramite `clear_report_widget_keys(st.session_state)`, porta la barra a `1.0`, svuota `status_text`, imposta `st.session_state["report_flash_success"] = "Valutazione completata."` e lancia `st.rerun()`.
 
 #### `render_report_tab`
@@ -469,8 +472,8 @@ def _run_batch_evaluation(
 ```python
 def render_report_tab(
     state: SessionStateData,
-    repository: Any,
-    risk_analyzer: Any,
+    repository: SessionStoreProtocol,
+    risk_analyzer: RiskAnalyzerProtocol,
 ) -> None
 ```
 
@@ -484,7 +487,7 @@ def render_report_tab(
   4. **Form di visualizzazione e override Human-in-the-Loop (`st.form("manual_override_form")`):**
      - Ordina i record per `risk_factor` decrescente.
      - Per ciascun `record`:
-       - Calcola l'etichetta qualitativa tramite `get_risk_indicator(record.risk_factor)` e verifica `_is_error_record(record)`.
+       - Calcola l'etichetta qualitativa tramite `get_risk_indicator(record.risk_factor)` e verifica `record.status == EvaluationStatus.ERROR`.
        - Renderizza un `st.expander` il cui titolo include minaccia, etichetta rischio, `Risk Factor` ed eventuale suffisso `" | Errore di valutazione LLM"`.
        - Se il record è in stato `ERROR`, mostra un box `st.error` con `record.error_message` (o messaggio generico se assente).
        - Colonna sinistra (`[7]`): asset coinvolti, misure totali, preventive, mitigative, `likelihood_reasoning` e `impact_reasoning`.
@@ -499,7 +502,7 @@ def render_report_tab(
          )
          ```
          garantendo il ricalcolo di `risk_factor`, il passaggio a `EVALUATED` e la pulizia di `error_message`.
-     - Al termine del ciclo, se `submitted` è `True`, salva con `repository.save(state)`, imposta `report_flash_success = "Modifiche salvate con successo."` e invoca `st.rerun()`.
+     - Al termine del ciclo, se `submitted` è `True`, salva con `repository.save(state)`, chiama `clear_report_widget_keys(st.session_state)` per sincronizzare i widget al rerun, imposta `report_flash_success = "Modifiche salvate con successo."` e invoca `st.rerun()`.
 
 ---
 
@@ -516,18 +519,18 @@ Mappa i due identificativi interni di strategia alle etichette leggibili nella U
 ```python
 def render_assets_tab(
     state: SessionStateData,
-    repository: Any,
-    asset_extractor: Any,
+    repository: SessionStoreProtocol,
+    asset_extractor: AssetExtractionServiceProtocol,
 ) -> None
 ```
 
 - **Comportamento interno:**
   1. Consuma e mostra eventuale `assets_flash_success`.
-  2. Verifica tramite `supports_kwarg(asset_extractor.extract_assets_pipeline, "mode")` se il selettore di strategia è supportato. In caso affermativo renderizza un `st.radio` orizzontale (`key="asset_extraction_mode_selector"`) inizializzato da `state.asset_extraction_mode` (fallback `"contextual"`). Ogni cambiamento viene salvato in `state.asset_extraction_mode` e persistito con `repository.save(state)`.
+  2. Renderizza il selettore `st.radio` orizzontale (`key="asset_extraction_mode_selector"`) per scegliere tra `"contextual"` e `"clustering"`, inizializzato da `state.asset_extraction_mode` (fallback `"contextual"`). Ogni cambiamento viene salvato in `state.asset_extraction_mode` e persistito con `repository.save(state)`.
   3. **Barra azioni (4 colonne):**
      - **Estrazione (`"Estrai Asset dai Documenti di Sistema"`):**
        - Determina se `system_documents/` contiene file tramite `asset_extractor.list_documents()`. Se è vuota, passa `extra_text=state.general_context`; se contiene file, passa `extra_text=""` (evitando duplicazione, lasciando comunque `general_context` come contesto guida).
-       - Invoca `asset_extractor.extract_assets_pipeline(**kwargs)`.
+       - Invoca `asset_extractor.extract_assets_pipeline(extra_text=..., general_context=state.general_context, mode=selected_mode)`.
        - Se `res.described_assets` non è vuoto: fonde gli asset tramite `merge_extracted_assets(state.extracted_assets, res.described_assets)`, salva lo stato, imposta `assets_flash_success` con il totale individuato e `added_count`, e chiama `st.rerun()`.
        - Se non ci sono asset ma `res.failed_chunks > 0`, mostra `st.error` con `res.last_error`.
        - Se entrambi sono vuoti, mostra `st.warning`.

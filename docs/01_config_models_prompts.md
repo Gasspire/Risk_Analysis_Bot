@@ -2,8 +2,9 @@
 
 Questo documento descrive il layer di fondazione dell'applicazione composto da:
 - [config.py](../config.py) e [.env.example](../.env.example): configurazione tipizzata tramite `pydantic-settings`, validazione dell'endpoint Ollama, logging idempotente e costanti retrocompatibili.
-- [models.py](../models.py): tipi vincolati, enumerazioni di stato/intento, modelli di dominio con invarianti e schemi Pydantic per lo structured output LLM.
-- [prompt.py](../prompt.py): difesa XML anti-prompt-injection (`sanitize_xml_content`), system prompt, human prompt e few-shot example per tutte le catene dell'applicazione.
+- [models.py](../models.py): costanti di default in inglese, tipi vincolati, enumerazioni di stato/intento e modelli di dominio/stato con invarianti ed helper (`has_classified_measures`, `has_reasoning`, `active_intent`).
+- [core/schemas.py](../core/schemas.py): sede canonica dei 12 schemi Pydantic per lo structured output LLM (re-esportati per retrocompatibilità in `models.py` e `llm_handler/handlers/schemas.py`).
+- [prompt.py](../prompt.py): difesa XML anti-prompt-injection (`sanitize_xml_content`), system prompt, human prompt e few-shot example English-only per tutte le catene dell'applicazione.
 
 ---
 
@@ -41,7 +42,7 @@ model_config = SettingsConfigDict(
 - `extra="ignore"`: ignora eventuali variabili d'ambiente non dichiarate nella classe.
 - `populate_by_name=True`: consente di passare i parametri sia per nome dell'attributo Python sia tramite gli alias definiti in `AliasChoices`.
 
-#### Tutte le 18 Proprietà Configurabili
+#### Tutte le 17 Proprietà Configurabili
 
 | #   | Attributo              | Tipo    | Default                    | Vincoli                                      | `AliasChoices`                                  | Descrizione                                                                                      |
 | :-- | :--------------------- | :------ | :------------------------- | :------------------------------------------- | :---------------------------------------------- | :----------------------------------------------------------------------------------------------- |
@@ -53,16 +54,15 @@ model_config = SettingsConfigDict(
 | 6   | `llm_request_timeout`  | `float` | `120.0`                    | `gt=0.0`                                     | `"LLM_REQUEST_TIMEOUT"`                         | Timeout HTTP in secondi per chiamate LLM/embedding                                               |
 | 7   | `llm_parallel_enabled` | `bool`  | `False`                    | —                                            | `"LLM_PARALLEL_ENABLED"`                        | Abilita esecuzione parallela delle iterazioni L/I                                                |
 | 8   | `llm_max_workers`      | `int`   | `2`                        | `ge=1`, `le=16`                              | `"LLM_MAX_WORKERS"`                             | Numero massimo di worker thread paralleli                                                        |
-| 9   | `core_kb_dir`          | `str`   | `"./base_rag_documents"`   | —                                            | `"BASE_RAG_DIR"`, `"CORE_KB_DIR"`               | Directory di default per documenti RAG di riferimento                                            |
+| 9   | `core_kb_dir`          | `str`   | `"./base_rag_documents"`   | —                                            | `"BASE_RAG_DIR"`, `"CORE_KB_DIR"`               | Directory dei documenti RAG base copiati nei nuovi workspace                                     |
 | 10  | `asset_docs_dir`       | `str`   | `"./system_documents"`     | —                                            | `"ASSET_DOCS_DIR"`                              | Directory di fallback per documenti di sistema (usata se `AssetExtractor` non riceve `docs_dir`) |
 | 11  | `chroma_persist_dir`   | `str`   | `"./chroma_db"`            | —                                            | `"CHROMA_PERSIST_DIR"`                          | Directory di persistenza ChromaDB di default                                                     |
 | 12  | `session_file`         | `str`   | `"session_backup.json"`    | —                                            | `"SESSION_FILE"`                                | Nome file di fallback per salvataggio sessione singola                                           |
-| 13  | `sessions_dir`         | `str`   | `"./sessions"`             | —                                            | `"SESSIONS_DIR"`                                | Directory per persistenza multi-sessione                                                         |
-| 14  | `workspaces_dir`       | `str`   | `"./workspaces"`           | —                                            | `"WORKSPACES_DIR"`                              | Directory radice dei workspace isolati                                                           |
-| 15  | `chats_dir`            | `str`   | `"./chats"`                | —                                            | `"CHATS_DIR"`                                   | Directory di fallback per la cronologia chat                                                     |
-| 16  | `default_context`      | `str`   | `""`                       | —                                            | `"DEFAULT_CONTEXT"`                             | Contesto generale opzionale precompilato su nuove sessioni                                       |
-| 17  | `rag_score_threshold`  | `float` | `0.35`                     | `ge=0.0`, `le=1.0`                           | `"RAG_SCORE_THRESHOLD"`                         | Soglia minima di rilevanza per il retrieval RAG                                                  |
-| 18  | `log_level`            | `str`   | `"INFO"`                   | —                                            | `"LOG_LEVEL"`                                   | Livello di logging applicativo                                                                   |
+| 13  | `workspaces_dir`       | `str`   | `"./workspaces"`           | —                                            | `"WORKSPACES_DIR"`                              | Directory radice dei workspace isolati                                                           |
+| 14  | `chats_dir`            | `str`   | `"./chats"`                | —                                            | `"CHATS_DIR"`                                   | Directory di fallback per la cronologia chat                                                     |
+| 15  | `default_context`      | `str`   | `""`                       | —                                            | `"DEFAULT_CONTEXT"`                             | Contesto generale opzionale precompilato su nuove sessioni                                       |
+| 16  | `rag_score_threshold`  | `float` | `0.35`                     | `ge=0.0`, `le=1.0`                           | `"RAG_SCORE_THRESHOLD"`                         | Soglia minima di rilevanza per il retrieval RAG                                                  |
+| 17  | `log_level`            | `str`   | `"INFO"`                   | —                                            | `"LOG_LEVEL"`                                   | Livello di logging applicativo                                                                   |
 
 > [!NOTE]
 > Nel runtime multi-workspace orchestrato da [app.py](../app.py), `get_workspace_services` passa a `RAGEngine` i percorsi isolati del workspace attivo: `persist_dir=ws_paths["chroma_dir"]` (`./workspaces/<workspace_id>/chroma_db`) e `core_kb_dir=ws_paths["rag_documents_dir"]` (`./workspaces/<workspace_id>/documents_rag`). Analogamente `AssetExtractor`, `SessionRepository` e `ChatRepository` ricevono i rispettivi percorsi confinati sotto `./workspaces/<workspace_id>/`. I valori di `core_kb_dir`, `chroma_persist_dir`, `asset_docs_dir`, `session_file` e `chats_dir` in `Settings` fungono da default di modulo quando tali componenti vengono istanziati direttamente senza percorso esplicito.
@@ -96,25 +96,28 @@ def validate_base_url(cls, value: str) -> str
 
 ### 1.4 Costanti Retrocompatibili ed Operative Esportate a Livello di Modulo
 
-Per garantire retrocompatibilità con tutti i moduli importatori, [config.py](../config.py) espone tutte le 18 proprietà di `settings` come costanti a livello di modulo:
+Per garantire retrocompatibilità con tutti i moduli importatori, [config.py](../config.py) espone tutte le 17 proprietà di `settings` come costanti a livello di modulo:
 
 - **Storiche:** `BASE_URL`, `MODEL_NAME`, `EMBEDDING_MODEL`, `TEMPERATURE`, `CORE_KB_DIR`, `ASSET_DOCS_DIR`, `CHROMA_PERSIST_DIR`, `SESSION_FILE`, `CHATS_DIR`, `DEFAULT_CONTEXT`.
-- **Operative e RAG:** `LLM_NUM_CTX`, `LLM_REQUEST_TIMEOUT`, `LLM_PARALLEL_ENABLED`, `LLM_MAX_WORKERS`, `SESSIONS_DIR`, `WORKSPACES_DIR`, `RAG_SCORE_THRESHOLD`, `LOG_LEVEL`.
+- **Operative e RAG:** `LLM_NUM_CTX`, `LLM_REQUEST_TIMEOUT`, `LLM_PARALLEL_ENABLED`, `LLM_MAX_WORKERS`, `WORKSPACES_DIR`, `RAG_SCORE_THRESHOLD`, `LOG_LEVEL`.
 
 ### 1.5 Template `.env.example`
 
 [.env.example](../.env.example) fornisce un modello documentato pronto per essere copiato in `.env`, suddiviso in 5 sezioni:
 1. **Ollama / LLM Endpoint & Models:** `OLLAMA_BASE_URL` (con nota per sviluppo locale `http://localhost:11434` vs Docker Compose `http://ollama:11434` / `http://host.docker.internal:11434`), `OLLAMA_MODEL`, `EMBEDDING_MODEL`.
 2. **LLM Generation & Concurrency Parameters:** `LLM_TEMPERATURE`, `LLM_NUM_CTX`, `LLM_REQUEST_TIMEOUT`, `LLM_PARALLEL_ENABLED` (`false` di default per evitare contesa su istanze Ollama locali), `LLM_MAX_WORKERS`.
-3. **Storage & Knowledge Base Paths:** `BASE_RAG_DIR=./base_rag_documents` (con riferimento all'alias legacy `CORE_KB_DIR`), `ASSET_DOCS_DIR`, `CHROMA_PERSIST_DIR`, `SESSION_FILE`, `SESSIONS_DIR`, `WORKSPACES_DIR`, `CHATS_DIR`, `DEFAULT_CONTEXT`.
+3. **Storage & Knowledge Base Paths:** `BASE_RAG_DIR=./base_rag_documents` (con riferimento all'alias legacy `CORE_KB_DIR`), `ASSET_DOCS_DIR`, `CHROMA_PERSIST_DIR`, `SESSION_FILE`, `WORKSPACES_DIR`, `CHATS_DIR`, `DEFAULT_CONTEXT`.
 4. **RAG Tuning:** `RAG_SCORE_THRESHOLD=0.35`.
 5. **Logging:** `LOG_LEVEL=INFO`.
 
 ---
 
-## 2. Modelli di Dominio, Stato e Schemi LLM (`models.py`)
+## 2. Modelli di Dominio, Stato (`models.py`) e Schemi LLM (`core/schemas.py`)
 
-[models.py](../models.py) definisce l'intero contratto tipizzato dell'applicazione tramite Pydantic v2 e `Enum`.
+[models.py](../models.py) definisce il contratto di dominio e stato dell'applicazione tramite Pydantic v2 e `Enum`, oltre alle tre costanti di default in inglese:
+- `DEFAULT_UNCLASSIFIED_MEASURES = "Not yet classified"`
+- `DEFAULT_PENDING_REASONING = "Pending evaluation."`
+- `DEFAULT_UNAVAILABLE_DESCRIPTION = "Description not available."`
 
 ### 2.1 Tipi Custom e Enumerazioni
 
@@ -162,19 +165,22 @@ Rappresenta una singola minaccia con controlli classificati, punteggi, motivazio
 | `threat` | `NonEmptyStr` | *obbligatorio* | Nome/descrizione della minaccia |
 | `affected_assets` | `NonEmptyStr` | *obbligatorio* | Asset interessati |
 | `security_measures` | `NonEmptyStr` | *obbligatorio* | Misure di sicurezza dichiarate |
-| `preventive_measures` | `str` | `"Non ancora classificate"` | Misure classificate come preventive |
-| `mitigative_measures` | `str` | `"Non ancora classificate"` | Misure classificate come mitigative |
+| `preventive_measures` | `str` | `DEFAULT_UNCLASSIFIED_MEASURES` (`"Not yet classified"`) | Misure classificate come preventive |
+| `mitigative_measures` | `str` | `DEFAULT_UNCLASSIFIED_MEASURES` (`"Not yet classified"`) | Misure classificate come mitigative |
 | `likelihood` | `int` | `1` | `ge=1, le=5` |
 | `impact` | `int` | `1` | `ge=1, le=5` |
 | `risk_factor` | `int` | `1` | `ge=1, le=25`; mantenuto pari a `likelihood * impact` |
-| `likelihood_reasoning` | `str` | `"Da valutare."` | Motivazione del punteggio di Likelihood |
-| `impact_reasoning` | `str` | `"Da valutare."` | Motivazione del punteggio di Impact |
+| `likelihood_reasoning` | `str` | `DEFAULT_PENDING_REASONING` (`"Pending evaluation."`) | Motivazione del punteggio di Likelihood |
+| `impact_reasoning` | `str` | `DEFAULT_PENDING_REASONING` (`"Pending evaluation."`) | Motivazione del punteggio di Impact |
 | `status` | `EvaluationStatus` | `EvaluationStatus.PENDING` | Stato della valutazione |
 | `error_message` | `Optional[str]` | `None` | Messaggio di errore se `status == ERROR` |
 
 - **Validatore `@model_validator(mode="after") _sync_risk_factor(self) -> "ThreatRecord"`:**
   Garantisce l'invariante di dominio `self.risk_factor = self.likelihood * self.impact` alla costruzione e alla deserializzazione (es. import JSON o caricamento da disco), indipendentemente da eventuali valori incongruenti passati in `risk_factor`.
-- **Metodo `update_scores(self, likelihood: Optional[int] = None, impact: Optional[int] = None, status: Optional[EvaluationStatus] = None, clear_error: bool = False) -> "ThreatRecord"`:**
+- **Helper di dominio `has_classified_measures()` e `has_reasoning(dimension=None)`:**
+  - `has_classified_measures() -> bool`: restituisce `True` se sia `preventive_measures` sia `mitigative_measures` sono diverse da `DEFAULT_UNCLASSIFIED_MEASURES`.
+  - `has_reasoning(dimension: Optional[Literal["likelihood", "impact"]] = None) -> bool`: verifica se il reasoning richiesto (o entrambi) è valorizzato e diverso da `""` / `DEFAULT_PENDING_REASONING`.
+- **Metodo `update_scores(...)`:**
   - **Parametri:**
     - `likelihood`: nuovo punteggio opzionale (intero 1–5).
     - `impact`: nuovo punteggio opzionale (intero 1–5).
@@ -191,7 +197,7 @@ Rappresenta una singola minaccia con controlli classificati, punteggi, motivazio
 #### `ExtractedAssetRecord(BaseModel)`
 Rappresenta un asset proteggibile estratto dalla documentazione di sistema o inserito manualmente:
 - `name: NonEmptyStr` — nome canonico dell'asset.
-- `description: str = "Descrizione non disponibile."` — descrizione concisa (1–2 frasi) di ruolo e funzione dell'asset.
+- `description: str = DEFAULT_UNAVAILABLE_DESCRIPTION` (`"Description not available."`) — descrizione concisa (1–2 frasi) di ruolo e funzione dell'asset.
 
 #### `SessionStateData(BaseModel)`
 Contenitore persistibile dello stato completo di una sessione/workspace:
@@ -213,9 +219,11 @@ Contenitore persistibile dello stato completo di una sessione/workspace:
 | `num_iterations`                | `int`                                 | `1`                 | Numero di run per minaccia (`ge=1, le=10`) per calcolo moda conservativa              |
 | `asset_extraction_mode`         | `Literal["contextual", "clustering"]` | `"contextual"`      | Strategia selezionata per l'estrazione asset                                          |
 
-### 2.3 Schemi per Structured Output LLM
+- **Metodo `active_intent(self) -> Optional[IntentType]`:** restituisce l'`IntentType` del flusso multi-turno eventualmente in corso (`SINGLE_THREAT_ANALYSIS` se `bot_state` è `AWAITING_THREAT_DETAILS`/`AWAITING_THREAT_CONFIRMATION` o `pending_threat` è valorizzato; `DISCUSS_MODIFY` se `bot_state` è `AWAITING_THREAT_SELECTION`/`DISCUSSING_THREAT` o `pending_discussion_candidates` / `active_threat_id` è valorizzato; altrimenti `None`).
 
-Tutti gli schemi seguenti sono passati a `.with_structured_output(...)` nelle catene di [core/llm_chains.py](../core/llm_chains.py):
+### 2.3 Schemi per Structured Output LLM (`core/schemas.py`)
+
+Tutti i 12 schemi di output strutturato LLM sono raccolti in [core/schemas.py](../core/schemas.py) (con re-export retrocompatibili in `models.py` e `llm_handler/handlers/schemas.py`):
 
 1. **`IntentOutput(BaseModel)`:**
    - `intent: IntentType` — uno dei 7 valori dell'enum.
@@ -235,6 +243,10 @@ Tutti gli schemi seguenti sono passati a `.with_structured_output(...)` nelle ca
    - `ClusterAssetEvaluation`: `cluster_id: int`, `contains_protectable_assets: bool`, `extracted_assets: List[str]`.
    - `AssetExtractionOutput`: `clusters_evaluation: List[ClusterAssetEvaluation]`.
    - `AssetDescriptionsOutput`: `assets: List[ExtractedAssetRecord]`.
+7. **Schemi Conversazionali degli Handler:**
+   - `StateExtractionSchema`: `threat`, `affected_assets`, `security_measures` normalizzati tramite `clean_optional_str` (preservando `"None"` su `security_measures`).
+   - `ReevaluateExtractionSchema`: `filter_keyword`, `additional_rule_l`, `additional_rule_i`, `general_observation`.
+   - `DiscussModifySchema`: 16 campi validati con coercizione booleana, bounds `1..5` su `updated_likelihood`/`updated_impact` e normalizzazione stringhe.
 
 ---
 
@@ -324,14 +336,14 @@ Template minimale usato dalle catene di intent routing e degli handler:
 - Combinato in `LLMChainFactory.get_intent_chain()` con `HUMAN_PROMPT_USER_INPUT`.
 
 #### G. Estrazione Parametri di Stato e Rivalutazione
-- **`STATE_EXTRACTOR_PROMPT`:** supporta esplicitamente input in inglese e italiano; riceve `<current_state>` (`current_threat`, `current_assets`, `current_measures`) e `<user_input>`, mantiene i valori esistenti non `"null"`, applica la regola critica sulla **assenza esplicita di misure** (`"None"` letterale anziché `null` per frasi come `"None"`, `"no controls"`, `"nessuna"`, `"niente"`, `"senza misure"`), e produce un JSON a 3 campi (`threat`, `affected_assets`, `security_measures`).
-- **`REEVALUATE_EXTRACTOR_PROMPT`:** supporta input in inglese e italiano; riceve `<extracted_entities>{entities}</extracted_entities>` e `<user_input>` per estrarre un JSON a 4 campi: `filter_keyword` (`null` se il filtro è puramente numerico), `additional_rule_l`, `additional_rule_i`, `general_observation`.
+- **`STATE_EXTRACTOR_PROMPT`:** prompt English-only; riceve `<current_state>` (`current_threat`, `current_assets`, `current_measures`) e `<user_input>`, mantiene i valori esistenti non `"null"`, applica la regola critica sulla **assenza esplicita di misure** (`"None"` letterale anziché `null` per frasi inglesi come `"None"`, `"no security measures"`, `"no controls"`, `"nothing"`, `"n/a"`), e produce un JSON a 3 campi (`threat`, `affected_assets`, `security_measures`).
+- **`REEVALUATE_EXTRACTOR_PROMPT`:** prompt English-only; riceve `<extracted_entities>{entities}</extracted_entities>` e `<user_input>` per estrarre un JSON a 4 campi: `filter_keyword` (`null` se il filtro è puramente numerico), `additional_rule_l`, `additional_rule_i`, `general_observation`.
 
 #### H. Discussione e Modifica Interattiva (`DISCUSS_MODIFY_PROMPT`)
-- Comprende messaggi in ingresso sia in inglese sia in italiano, generando `response_text` e i reasoning aggiornati in inglese oggettivo.
+- Prompt English-only: genera `response_text` e i reasoning aggiornati in inglese oggettivo.
 - Riceve `<current_assessment>` con tutti i campi correnti del `ThreatRecord` (incluso `{risk_label}`) e `<user_input>`.
 - Applica **8 regole operative** (chiusura esplicita/implicita `is_finished`, override numerici 1–5, coerenza dei reasoning aggiornati, estrazione di regole temporanee `additional_rule_l`/`additional_rule_i`/`general_observation` solo su richiesta di rivalutazione, modifica liste complete di asset/misure lasciando `null` i punteggi per innescare la rivalutazione automatica, flag `keep_likelihood_unchanged`/`keep_impact_unchanged`, `show_current_state`, divieto di ripetere l'intera card in `response_text`).
-- Include **3 few-shot examples** (`Example A` override punteggio, `Example B` aggiunta misura con rivalutazione automatica, `Example C` chiusura in italiano) e specifica lo schema JSON a **16 campi** corrispondente a `DiscussModifySchema`.
+- Include **3 few-shot examples** in inglese (`Example A` override punteggio, `Example B` aggiunta misura con rivalutazione automatica, `Example C` conferma e chiusura `"Confirm and close the discussion."`) e specifica lo schema JSON a **16 campi** corrispondente a `DiscussModifySchema`.
 
 #### I. Q&A su Knowledge Base RAG (`RAG_INFO_SYSTEM_PROMPT` & `HUMAN_PROMPT_RAG_INFO`)
 - **`RAG_INFO_SYSTEM_PROMPT`:** inietta `<general_context>{general_context}</general_context>`, impone di basare la risposta su `<rag_context>` e `<general_context>`, di citare esplicitamente le fonti inline `[Source: ...]` presenti in `<rag_context>` senza mai inventarne di inesistenti, e di distinguere chiaramente eventuali standard generali (ISO/IEC 27001, 27005, NIST SP 800-53, MITRE ATT&CK) dai fatti documentati.
@@ -342,4 +354,4 @@ Template minimale usato dalle catene di intent routing e degli handler:
    - `ASSET_EXTRACTION_EXAMPLES` + `ASSET_EXTRACTION_SYSTEM_PROMPT` + `HUMAN_PROMPT_ASSET_EXTRACTION`: valuta blocchi di cluster semantici in `<clusters_data>{clusters_text}</clusters_data>` con `<general_context>`, filtrando sostantivi astratti e termini vaghi (fino a 8–10 asset canonici per cluster, popolando `AssetExtractionOutput`).
    - `ASSET_DESCRIPTION_EXAMPLES` + `ASSET_DESCRIPTION_SYSTEM_PROMPT` + `HUMAN_PROMPT_ASSET_DESCRIPTION`: genera descrizioni di 1–2 frasi (max 35 parole) per ogni asset in `<assets_list>{assets_list}</assets_list>` ancorandosi a `<document_context>{document_context}</document_context>` e `<general_context>` (popolando `AssetDescriptionsOutput`).
 2. **Strategia Contextual (`core/asset_extraction/contextual_strategy.py`):**
-   - `CONTEXTUAL_ASSET_EXAMPLES` (esempi bilingue: uno su testo inglese e uno su testo italiano) + `CONTEXTUAL_ASSET_EXTRACTION_SYSTEM_PROMPT` + `HUMAN_PROMPT_CONTEXTUAL_ASSET_EXTRACTION`: estrae in un singolo passaggio per chunk sia i nomi canonici degli asset proteggibili (preservando la lingua del documento) sia le relative descrizioni di 1–2 frasi (max 35 parole) da `<document_context>` e `<general_context>`, scartando policy, normative e vocaboli generici (popolando `AssetDescriptionsOutput`).
+   - `CONTEXTUAL_ASSET_EXAMPLES` (esempio inglese) + `CONTEXTUAL_ASSET_EXTRACTION_SYSTEM_PROMPT` + `HUMAN_PROMPT_CONTEXTUAL_ASSET_EXTRACTION`: estrae in un singolo passaggio per chunk sia i nomi canonici degli asset proteggibili sia le relative descrizioni di 1–2 frasi (max 35 parole) da `<document_context>` e `<general_context>`, scartando policy, normative e vocaboli generici (popolando `AssetDescriptionsOutput`).

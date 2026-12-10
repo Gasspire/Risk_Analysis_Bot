@@ -19,22 +19,10 @@ logger = logging.getLogger(__name__)
 
 
 class ChatRepository:
-    """Manage chat JSON files with atomic writes, path confinement, and optional session isolation."""
+    """Manage chat JSON files with atomic writes and path confinement."""
 
-    def __init__(
-        self,
-        chats_dir: str = CHATS_DIR,
-        session_id: Optional[str] = None,
-    ) -> None:
-        self.session_id: Optional[str] = None
-        if session_id is None:
-            self.chats_dir = chats_dir
-        else:
-            safe_session_id = sanitize_safe_name(session_id, fallback_prefix="session")
-            candidate_dir = os.path.join(chats_dir, safe_session_id)
-            self.chats_dir = ensure_safe_path(chats_dir, candidate_dir)
-            self.session_id = safe_session_id
-
+    def __init__(self, chats_dir: str = CHATS_DIR) -> None:
+        self.chats_dir = chats_dir
         os.makedirs(self.chats_dir, exist_ok=True)
 
     def _sanitize_filename(self, name: str) -> str:
@@ -87,25 +75,23 @@ class ChatRepository:
                     if isinstance(data, dict) and "messages" in data:
                         return data.get("messages", [])
             except Exception as exc:
-                logger.warning(
-                    "Errore durante il caricamento della chat '%s': %s", name, exc
-                )
+                logger.warning("Error loading chat '%s': %s", name, exc)
 
         return []
 
     def save_chat(self, name: str, messages: List[Dict[str, str]]) -> None:
-        """Salva la cronologia messaggi nel file specificato."""
+        """Save message history to the specified chat file."""
         filepath = self._get_path(name)
         try:
             atomic_write_json(filepath, messages, indent=2)
         except Exception as exc:
-            logger.error("Errore durante il salvataggio della chat '%s': %s", name, exc)
+            logger.error("Error saving chat '%s': %s", name, exc)
 
     def create_chat(self, custom_name: Optional[str] = None) -> str:
         """
-        Crea un nuovo file di chat vuoto. Se il nome non è specificato,
-        usa una convenzione temporale (es. Chat_2026-11-02_11-50-00).
-        Restituisce il nome assegnato (senza estensione).
+        Create a new empty chat file. If no name is specified,
+        use a timestamped convention (e.g., Chat_2026-11-02_11-50-00).
+        Return the assigned chat name (without extension).
         """
         if custom_name and custom_name.strip():
             base_name = self._sanitize_filename(custom_name.strip())
@@ -123,7 +109,7 @@ class ChatRepository:
             return final_name
 
     def delete_chat(self, name: str) -> bool:
-        """Elimina il file della chat specificata."""
+        """Delete the specified chat file."""
         filepath = self._get_path(name)
         with get_path_lock(filepath):
             if os.path.exists(filepath):
@@ -131,21 +117,19 @@ class ChatRepository:
                     os.remove(filepath)
                     return True
                 except Exception as exc:
-                    logger.error(
-                        "Errore durante l'eliminazione della chat '%s': %s", name, exc
-                    )
+                    logger.error("Error deleting chat '%s': %s", name, exc)
         return False
 
     def rename_chat(self, old_name: str, new_name: str) -> Tuple[bool, str]:
         """
-        Rinomina una chat esistente.
-        Restituisce una tupla (successo: bool, nome_finale_o_errore: str).
+        Rename an existing chat.
+        Return a tuple (success: bool, final_name_or_error: str).
         """
         clean_new = strict_sanitize_name(new_name)
         if clean_new is None:
             return (
                 False,
-                "Il nuovo nome non è valido o contiene solo caratteri non ammessi.",
+                "The new name is invalid or contains only disallowed characters.",
             )
 
         old_path = self._get_path(old_name)
@@ -160,25 +144,25 @@ class ChatRepository:
                 second_lock.acquire()
             try:
                 if not os.path.exists(old_path):
-                    return False, f"La chat '{old_name}' non esiste."
+                    return False, f"Chat '{old_name}' does not exist."
 
                 if os.path.abspath(old_path) == os.path.abspath(new_path):
                     return True, clean_new
 
                 if os.path.exists(new_path):
-                    return False, f"Esiste già una chat con il nome '{clean_new}'."
+                    return False, f"A chat named '{clean_new}' already exists."
 
                 try:
                     os.replace(old_path, new_path)
                     return True, clean_new
                 except Exception as exc:
                     logger.error(
-                        "Errore durante la rinomina della chat '%s' -> '%s': %s",
+                        "Error renaming chat '%s' -> '%s': %s",
                         old_name,
                         clean_new,
                         exc,
                     )
-                    return False, f"Errore durante la rinomina del file: {exc}"
+                    return False, f"Error renaming file: {exc}"
             finally:
                 if second_lock is not None:
                     second_lock.release()

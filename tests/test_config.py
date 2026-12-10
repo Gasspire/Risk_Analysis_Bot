@@ -27,7 +27,6 @@ _ALL_CONFIG_ENV_KEYS: tuple[str, ...] = (
     "ASSET_DOCS_DIR",
     "CHROMA_PERSIST_DIR",
     "SESSION_FILE",
-    "SESSIONS_DIR",
     "WORKSPACES_DIR",
     "CHATS_DIR",
     "DEFAULT_CONTEXT",
@@ -60,7 +59,6 @@ def test_settings_safe_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cfg.asset_docs_dir == "./system_documents"
     assert cfg.chroma_persist_dir == "./chroma_db"
     assert cfg.session_file == "session_backup.json"
-    assert cfg.sessions_dir == "./sessions"
     assert cfg.workspaces_dir == "./workspaces"
     assert cfg.chats_dir == "./chats"
     assert cfg.default_context == ""
@@ -179,7 +177,6 @@ def test_configure_logging_and_module_exports(monkeypatch: pytest.MonkeyPatch) -
         "LLM_REQUEST_TIMEOUT",
         "LLM_PARALLEL_ENABLED",
         "LLM_MAX_WORKERS",
-        "SESSIONS_DIR",
         "WORKSPACES_DIR",
         "RAG_SCORE_THRESHOLD",
         "LOG_LEVEL",

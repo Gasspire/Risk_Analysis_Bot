@@ -12,6 +12,7 @@ from config import ASSET_DOCS_DIR, BASE_URL, EMBEDDING_MODEL, LLM_REQUEST_TIMEOU
 from core.asset_extraction import (
     AssetDeduplicator,
     AssetExtractionPipelineResult,
+    AssetExtractionStrategy,
     ClusteringAssetStrategy,
     ContextualAssetStrategy,
     SemanticCluster,
@@ -19,6 +20,7 @@ from core.asset_extraction import (
 )
 from core.llm_chains import LLMChainFactory
 from models import ClusterAssetEvaluation, ExtractedAssetRecord
+from protocols import LLMChainFactoryProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -31,8 +33,8 @@ __all__ = [
 
 class AssetExtractor:
     """
-    Façade retrocompatibile per la pipeline di estrazione degli asset dai documenti di sistema.
-    Supporta sia la strategia ibrida di clustering (`clustering`) sia quella contestuale LLM (`contextual`).
+    Backward-compatible facade for the system document asset extraction pipeline.
+    Supports both the hybrid clustering strategy (`clustering`) and contextual LLM extraction (`contextual`).
     """
 
     VALID_MODES = ("clustering", "contextual")
@@ -41,7 +43,7 @@ class AssetExtractor:
 
     def __init__(
         self,
-        chain_factory: Optional[LLMChainFactory] = None,
+        chain_factory: Optional[LLMChainFactoryProtocol] = None,
         docs_dir: str = ASSET_DOCS_DIR,
         spacy_model: str = "en_core_web_sm",
         embedding_model: str = EMBEDDING_MODEL,
@@ -83,9 +85,13 @@ class AssetExtractor:
             chain_factory=self.chain_factory,
             deduplicator=self.deduplicator,
         )
+        self.strategies: Dict[str, AssetExtractionStrategy] = {
+            "clustering": self.clustering_strategy,
+            "contextual": self.contextual_strategy,
+        }
 
     def _get_nlp(self) -> Language:
-        """Carica pigramente (lazy load) il modello spaCy configurato condividendolo tra workspace."""
+        """Lazily load the configured spaCy model and share it across workspaces."""
         with self._nlp_lock:
             if self._nlp is not None:
                 return self._nlp
@@ -96,19 +102,19 @@ class AssetExtractor:
                         cached = spacy.load(self.spacy_model)
                     except OSError as exc:
                         raise RuntimeError(
-                            f"Modello spaCy '{self.spacy_model}' non trovato. "
-                            f"Esegui: python -m spacy download {self.spacy_model}"
+                            f"spaCy model '{self.spacy_model}' not found. "
+                            f"Run: python -m spacy download {self.spacy_model}"
                         ) from exc
                     AssetExtractor._SHARED_NLP_CACHE[self.spacy_model] = cached
                 self._nlp = cached
                 return self._nlp
 
     def save_uploaded_documents(self, text_sources: List[Dict[str, str]]) -> int:
-        """Salva i documenti caricati nella directory dei documenti di sistema."""
+        """Save uploaded documents into the system documents directory."""
         return self.document_store.save_uploaded_documents(text_sources)
 
     def list_documents(self) -> List[str]:
-        """Restituisce l'elenco ordinato dei file .txt/.md presenti in docs_dir."""
+        """Return the sorted list of .txt/.md files in docs_dir."""
         return self.document_store.list_documents()
 
     def delete_document(self, filename: str) -> bool:
@@ -275,29 +281,23 @@ class AssetExtractor:
         mode: Optional[str] = None,
     ) -> AssetExtractionPipelineResult:
         """
-        Esegue la pipeline di estrazione degli asset secondo la strategia scelta:
-        - `clustering` (default): pipeline ibrida spaCy + Spherical K-Means + LLM
-        - `contextual`: estrazione contestuale multilingua direttamente sui chunk via LLM
+        Run the asset extraction pipeline using the selected strategy:
+        - `clustering` (default): hybrid spaCy + Spherical K-Means + LLM pipeline
+        - `contextual`: direct contextual LLM extraction over document chunks
         """
         selected_mode = (mode or self.default_mode).lower()
-        if selected_mode not in self.VALID_MODES:
+        strategy = self.strategies.get(selected_mode)
+        if strategy is None:
             raise ValueError(
-                f"Modalità di estrazione non valida: '{selected_mode}'. "
-                f"Valori ammessi: {', '.join(self.VALID_MODES)}."
+                f"Invalid extraction mode: '{selected_mode}'. "
+                f"Allowed values: {', '.join(self.strategies.keys())}."
             )
 
         full_text = self.load_documents_text(extra_text=extra_text)
         if not full_text:
             return AssetExtractionPipelineResult(extraction_mode=selected_mode)
 
-        if selected_mode == "contextual":
-            return self.contextual_strategy.extract(
-                full_text=full_text,
-                general_context=general_context,
-                dedup_similarity_threshold=dedup_similarity_threshold,
-            )
-
-        return self.clustering_strategy.extract(
+        return strategy.extract(
             full_text=full_text,
             general_context=general_context,
             k_min=k_min,

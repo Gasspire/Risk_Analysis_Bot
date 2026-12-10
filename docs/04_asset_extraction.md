@@ -23,18 +23,21 @@ Questo documento descrive in dettaglio la pipeline di estrazione degli asset pro
 L'identificazione degli asset di sistema da proteggere può operare secondo due strategie complementari, esposte in modo uniforme dalla façade `AssetExtractor`:
 
 - **Modalità `clustering`** (default della classe `AssetExtractor`): pipeline ibrida deterministica + LLM composta da estrazione NLP (`spaCy`) di sostantivi e sintagmi nominali, calcolo di embedding L2-normalizzati tramite `OllamaEmbeddings`, raggruppamento tramite **Spherical K-Means** con selezione automatica di `k` via Silhouette Score, filtraggio di coesione, fusione di cluster simili, selezione dei cluster rilevanti via LLM e generazione delle descrizioni contestualizzate.
-- **Modalità `contextual`** (default iniziale in [`SessionStateData`](../models.py) per nuove sessioni): pipeline multilingua che suddivide il testo in chunk sovrapposti e delega direttamente a un LLM con output strutturato l'estrazione simultanea di nomi canonici e descrizioni grounded, seguita da deduplica lessicale e semantica sui record estratti.
+- **Modalità `contextual`** (default iniziale in [`SessionStateData`](../models.py) per nuove sessioni): pipeline che suddivide il testo in chunk sovrapposti e delega direttamente a un LLM con output strutturato (`AssetDescriptionsOutput`) l'estrazione simultanea di nomi canonici e descrizioni grounded, seguita da deduplica lessicale e semantica sui record estratti.
 
 La responsabilità è ripartita nei seguenti componenti:
 
 | Modulo                                                                                            | Classe / Simboli                                   | Responsabilità Principale                                                                   |
 | :------------------------------------------------------------------------------------------------ | :------------------------------------------------- | :------------------------------------------------------------------------------------------ |
-| [`core/asset_extractor.py`](../core/asset_extractor.py)                                           | `AssetExtractor`                                   | Façade retrocompatibile, gestione cache condivisa spaCy e calcolo embedding                 |
-| [`core/asset_extraction/__init__.py`](../core/asset_extraction/__init__.py)                       | `SemanticCluster`, `AssetExtractionPipelineResult` | Strutture dati di supporto e riepilogo metriche di pipeline                                 |
-| [`core/asset_extraction/document_store.py`](../core/asset_extraction/document_store.py)           | `SystemDocumentStore`                              | Persistenza atomica, elenco, lettura resiliente ed eliminazione sicura di file `.txt`/`.md` |
-| [`core/asset_extraction/deduplicator.py`](../core/asset_extraction/deduplicator.py)               | `AssetDeduplicator`                                | Deduplica lessicale (con fallback no-spaCy) e semantica (cosine similarity)                 |
-| [`core/asset_extraction/contextual_strategy.py`](../core/asset_extraction/contextual_strategy.py) | `ContextualAssetStrategy`                          | Estrazione contestuale diretta per chunk con retry per-chunk                                |
-| [`core/asset_extraction/clustering_strategy.py`](../core/asset_extraction/clustering_strategy.py) | `ClusteringAssetStrategy`                          | Pipeline NLP spaCy + Spherical K-Means + filtro coesione + selezione/descrizione LLM        |
+| [`core/asset_extractor.py`](../core/asset_extractor.py)                                           | `AssetExtractor`                                                                   | Façade retrocompatibile, registry `strategies`, cache condivisa spaCy e calcolo embedding       |
+| [`core/asset_extraction/__init__.py`](../core/asset_extraction/__init__.py)                       | `SemanticCluster`, `AssetExtractionPipelineResult`, `AssetExtractionStrategy`      | Strutture dati condivise, `Protocol` uniforme per le strategie e re-export dei sottomoduli      |
+| [`core/asset_extraction/document_store.py`](../core/asset_extraction/document_store.py)           | `SystemDocumentStore`                                                              | Persistenza atomica, elenco, lettura resiliente ed eliminazione sicura di file `.txt`/`.md`     |
+| [`core/asset_extraction/deduplicator.py`](../core/asset_extraction/deduplicator.py)               | `AssetDeduplicator`, `merge_asset_records`                                         | Deduplica lessicale/semantica unificata e merge case-insensitive degli inventario asset         |
+| [`core/asset_extraction/contextual_strategy.py`](../core/asset_extraction/contextual_strategy.py) | `ContextualAssetStrategy`                                                          | Estrazione contestuale diretta per chunk tramite `core.llm_utils.invoke_with_retry`             |
+| [`core/asset_extraction/noun_extractor.py`](../core/asset_extraction/noun_extractor.py)           | `SpacyNounExtractor`                                                               | Estrazione lemmatizzata spaCy di sostantivi e sintagmi nominali candidati                       |
+| [`core/asset_extraction/clusterer.py`](../core/asset_extraction/clusterer.py)                     | `SphericalSemanticClusterer`                                                       | Spherical K-Means, scelta adattiva di `k`, filtro di coesione e fusione cluster affini          |
+| [`core/asset_extraction/describer.py`](../core/asset_extraction/describer.py)                     | `AssetDescriptionGenerator`                                                        | Selezione cluster via LLM, estrazione snippet rilevanti e generazione descrizioni               |
+| [`core/asset_extraction/clustering_strategy.py`](../core/asset_extraction/clustering_strategy.py) | `ClusteringAssetStrategy`                                                          | Coordinatore della pipeline ibrida che compone `SpacyNounExtractor`, `SphericalSemanticClusterer` e `AssetDescriptionGenerator` |
 
 ---
 
@@ -68,8 +71,7 @@ flowchart TD
 
 ## Dataclass e Tipi Esportati (`core/asset_extraction/__init__.py`)
 
-Il file [`core/asset_extraction/__init__.py`](../core/asset_extraction/__init__.py) definisce le due dataclass condivise e riesporta le classi dei sottomoduli in `__all__`:
-`["SemanticCluster", "AssetExtractionPipelineResult", "SystemDocumentStore", "AssetDeduplicator", "ContextualAssetStrategy", "ClusteringAssetStrategy"]`.
+Il file [`core/asset_extraction/__init__.py`](../core/asset_extraction/__init__.py) definisce le due dataclass condivise, il `Protocol` `AssetExtractionStrategy` e riesporta le classi dei sottomoduli in `__all__`.
 
 ### `SemanticCluster`
 
@@ -147,6 +149,7 @@ def __init__(
    - `self.deduplicator = AssetDeduplicator(compute_embeddings_fn=self.compute_embeddings, nlp_loader=self._get_nlp)`
    - `self.clustering_strategy = ClusteringAssetStrategy(chain_factory=self.chain_factory, nlp_loader=self._get_nlp, compute_embeddings_fn=self.compute_embeddings, deduplicator=self.deduplicator)`
    - `self.contextual_strategy = ContextualAssetStrategy(chain_factory=self.chain_factory, deduplicator=self.deduplicator)`
+   - `self.strategies: Dict[str, AssetExtractionStrategy] = {"clustering": self.clustering_strategy, "contextual": self.contextual_strategy}` (registry OCP per il dispatch dinamico delle strategie).
 
 ### `_get_nlp`
 
@@ -210,10 +213,9 @@ def extract_assets_pipeline(
 ```
 
 **Comportamento interno:**
-1. Risolve `selected_mode = (mode or self.default_mode).lower()`. Se non appartiene a `VALID_MODES` (`"clustering"`, `"contextual"`), solleva `ValueError`.
+1. Risolve `selected_mode = (mode or self.default_mode).lower()` e cerca la strategia corrispondente in `self.strategies`. Se assente, solleva `ValueError`.
 2. Carica il testo combinato tramite `self.load_documents_text(extra_text=extra_text)`. Se è vuoto, restituisce subito `AssetExtractionPipelineResult(extraction_mode=selected_mode)`.
-3. Se `selected_mode == "contextual"`, invoca `self.contextual_strategy.extract(full_text=full_text, general_context=general_context, dedup_similarity_threshold=dedup_similarity_threshold)`.
-4. Altrimenti invoca `self.clustering_strategy.extract(...)` passando tutti i parametri di clustering, coesione, merge e deduplica.
+3. Invoca uniformemente `strategy.extract(full_text=full_text, general_context=general_context, k_min=..., ..., dedup_similarity_threshold=...)` secondo il contratto `AssetExtractionStrategy`.
 
 ---
 
@@ -221,16 +223,12 @@ def extract_assets_pipeline(
 
 Implementata in [`core/asset_extraction/contextual_strategy.py`](../core/asset_extraction/contextual_strategy.py), esegue un'estrazione multilingua diretta tramite LLM strutturato senza dipendere da `spaCy`.
 
-### Prompt di Fallback di Modulo
-
-Il modulo definisce `_FALLBACK_SYSTEM_PROMPT` e `_FALLBACK_HUMAN_PROMPT`, utilizzati solo quando `self.chain_factory` non è un'istanza diretta di `LLMChainFactory` (ad esempio mock nei test) e il modulo `prompt` non espone `CONTEXTUAL_ASSET_EXTRACTION_SYSTEM_PROMPT` o `HUMAN_PROMPT_CONTEXTUAL_ASSET_EXTRACTION`.
-
 ### `__init__`
 
 ```python
 def __init__(
     self,
-    chain_factory: LLMChainFactory,
+    chain_factory: LLMChainFactoryProtocol,
     deduplicator: AssetDeduplicator,
     chunk_size: int = 2500,
     chunk_overlap: int = 300,
@@ -238,7 +236,7 @@ def __init__(
 )
 ```
 
-**Comportamento interno:** salva `chain_factory` e `deduplicator`, imposta `self.max_retries = max(1, max_retries)` (garantendo almeno 1 tentativo) e crea `self.splitter = RecursiveCharacterTextSplitter(chunk_size=chunk_size, chunk_overlap=chunk_overlap)`.
+**Comportamento interno:** salva `chain_factory` (tipizzato tramite `LLMChainFactoryProtocol`) e `deduplicator`, imposta `self.max_retries = max(1, max_retries)` (garantendo almeno 1 tentativo) e crea `self.splitter = RecursiveCharacterTextSplitter(chunk_size=chunk_size, chunk_overlap=chunk_overlap)`.
 
 ### `_build_chain`
 
@@ -246,9 +244,7 @@ def __init__(
 def _build_chain(self) -> Any
 ```
 
-**Comportamento interno:**
-- **Fast-path:** se `isinstance(self.chain_factory, LLMChainFactory)` è vero, restituisce direttamente `self.chain_factory.get_contextual_asset_extraction_chain()`.
-- **Fallback (es. test double / factory custom):** recupera `CONTEXTUAL_ASSET_EXTRACTION_SYSTEM_PROMPT` e `HUMAN_PROMPT_CONTEXTUAL_ASSET_EXTRACTION` da `prompt` (con fallback a `_FALLBACK_*`), costruisce un `ChatPromptTemplate`, effettua `.partial(contextual_asset_examples=...)` se nel system prompt è presente `{contextual_asset_examples}`, legge `num_ctx` assicurando almeno `8192` (`max(raw_num_ctx, 8192)` se `int`, altrimenti `8192`) e costruisce `tmpl | llm.with_structured_output(AssetDescriptionsOutput)` tramite `get_llm(num_predict=2048, temperature=0.0, seed=42, num_ctx=num_ctx)`.
+**Comportamento interno:** delega direttamente a `self.chain_factory.get_contextual_asset_extraction_chain()`.
 
 ### `extract`
 
@@ -258,17 +254,16 @@ def extract(
     full_text: str,
     general_context: str = "",
     dedup_similarity_threshold: float = 0.86,
+    **_unused: Any,
 ) -> AssetExtractionPipelineResult
 ```
 
 **Comportamento interno passo-passo:**
 1. Inizializza `result = AssetExtractionPipelineResult(extraction_mode="contextual")`.
 2. Verifica che `full_text` non sia vuoto e produce `chunks = [c.strip() for c in self.splitter.split_text(full_text) if c.strip()]`. Se non vi sono chunk validi, restituisce `result`.
-3. Ottiene la catena da `_build_chain()` e configura `Retrying(stop=stop_after_attempt(self.max_retries), wait=wait_none(), reraise=True)`.
-4. Per ciascun chunk `(idx, chunk)`:
-   - Esegue la chiamata LLM dentro il blocco `for attempt in retrying: with attempt:`.
+3. Ottiene la catena da `_build_chain()` e per ciascun chunk `(idx, chunk)`:
    - Applica `prompt.sanitize_xml_content` (con fallback identity lambda) sia su `general_context` (default `"None provided."`) sia su `chunk`.
-   - Se `chain.invoke(...)` restituisce `None`, solleva `ValueError("LLM returned empty structured output (None).")` così da attivare il retry.
+   - Esegue la chiamata tramite `core.llm_utils.invoke_with_retry(chain=chain, payload=..., max_retries=self.max_retries, retry_wait_seconds=0.5)` (che solleva `ValueError` se l'output è `None`).
    - Se tutti i tentativi per quel chunk falliscono, cattura l'eccezione, incrementa `result.failed_chunks`, aggiorna `result.last_error = str(exc)`, registra un `logger.warning` e prosegue con il chunk successivo senza interrompere l'intera estrazione.
    - Se la risposta contiene `response.assets`, li accoda in `raw_extracted_records`.
 5. Deduplica i record tramite `self.deduplicator.deduplicate_records(raw_extracted_records, semantic_threshold=dedup_similarity_threshold, use_spacy=False)`. L'opzione `use_spacy=False` mantiene la strategia agnostica rispetto alla lingua e priva di dipendenza runtime da `spaCy`.
@@ -293,40 +288,40 @@ Implementata in [`core/asset_extraction/clustering_strategy.py`](../core/asset_e
 ```python
 def __init__(
     self,
-    chain_factory: LLMChainFactory,
+    chain_factory: LLMChainFactoryProtocol,
     nlp_loader: Callable[[], Any],
     compute_embeddings_fn: Callable[[List[str]], np.ndarray],
     deduplicator: AssetDeduplicator,
 )
 ```
 
-Memorizza le dipendenze iniettate (inclusi i callable `nlp_loader` e `compute_embeddings_fn` forniti da `AssetExtractor`).
+Memorizza le dipendenze iniettate (inclusi i callable `nlp_loader` e `compute_embeddings_fn` forniti da `AssetExtractor`) e delega l'estrazione dei candidati a `SpacyNounExtractor` ([`noun_extractor.py`](../core/asset_extraction/noun_extractor.py)).
 
-### Preprocessing NLP (`spaCy`)
+### Preprocessing NLP (`SpacyNounExtractor` in `noun_extractor.py`)
 
-#### `_is_uppercase_acronym`
+#### `is_uppercase_acronym`
 
 ```python
 @staticmethod
-def _is_uppercase_acronym(token: Any) -> bool
+def is_uppercase_acronym(token: Any) -> bool
 ```
 
 Restituisce `True` se `token.text.strip()` è interamente maiuscolo, alfabetico e lungo almeno 2 caratteri (es. `"SQL"`, `"API"`, `"DMZ"`).
 
-#### `_clean_lemma`
+#### `clean_lemma`
 
 ```python
 @classmethod
-def _clean_lemma(cls, token: Any) -> str
+def clean_lemma(cls, token: Any) -> str
 ```
 
 Restituisce il testo in minuscolo per gli acronimi (evitando lemmatizzazioni errate); forza `"data"` se il token è `"data"` o il lemma spaCy è `"datum"`; negli altri casi restituisce `token.lemma_.strip().lower()`.
 
-#### `_split_chunk_subphrases`
+#### `split_chunk_subphrases`
 
 ```python
 @staticmethod
-def _split_chunk_subphrases(chunk: Any, doc: Any) -> List[List[Any]]
+def split_chunk_subphrases(chunk: Any, doc: Any) -> List[List[Any]]
 ```
 
 Spezza un `noun_chunk` di spaCy in più sotto-sintagmi coerenti:
@@ -531,8 +526,8 @@ Implementata in [`core/asset_extraction/deduplicator.py`](../core/asset_extracti
 
 ### Costanti di Modulo
 
-- `_PLACEHOLDER_DESCRIPTIONS`: `{"", "descrizione non disponibile.", "asset identified within the system architecture documentation."}` (usate per assegnare score `0` alle descrizioni segnaposto).
-- `_LIGHTWEIGHT_STOPWORDS`: stopword inglesi e italiane (`a`, `an`, `the`, `of`, `in`, `on`, `at`, `to`, `for`, `with`, `il`, `lo`, `la`, `i`, `gli`, `le`, `un`, `uno`, `una`, `di`, `del`, `dello`, `della`, `dei`, `degli`, `delle`).
+- `_PLACEHOLDER_DESCRIPTIONS`: `{"", DEFAULT_UNAVAILABLE_DESCRIPTION.lower(), "descrizione non disponibile.", "asset identified within the system architecture documentation."}` (usate per assegnare score `0` alle descrizioni segnaposto).
+- `_LIGHTWEIGHT_STOPWORDS`: stopword inglesi (`a`, `an`, `the`, `of`, `in`, `on`, `at`, `to`, `for`, `with`).
 
 ### `__init__`
 
@@ -611,7 +606,7 @@ def __init__(self, docs_dir: str, workspace_id: Optional[str] = None)
 def _resolve_confined_path(self, safe_filename: str) -> Optional[str]
 ```
 
-Risolve `os.path.realpath(os.path.join(base_real, safe_filename))` e restituisce il percorso solo se `os.path.commonpath([base_real, target_real]) == base_real` e `target_real != base_real`; altrimenti restituisce `None`.
+Delega a `storage.file_utils.ensure_safe_path(self.docs_dir, os.path.join(self.docs_dir, safe_filename))`, restituendo `None` se viene sollevato `ValueError`.
 
 ### `save_uploaded_documents`
 
@@ -621,7 +616,7 @@ def save_uploaded_documents(self, text_sources: List[Dict[str, str]]) -> int
 
 - **Parametri:** lista di dizionari `{"content": str, "source_name": str}`.
 - **Valore di ritorno:** numero di file effettivamente salvati.
-- **Comportamento interno:** sotto `self._lock`, garantisce l'esistenza di `self.docs_dir`, ignora contenuti vuoti, estrae `os.path.basename(raw_name.strip()) or "document.txt"`, appende `.txt` se l'estensione non rientra in `ALLOWED_EXTENSIONS`, verifica il path confinement tramite `_resolve_confined_path` e scrive ogni file in modo atomico tramite `tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.docs_dir, delete=False, prefix=".tmp_")` seguito da `os.replace(tmp_path, target_path)`. In caso di errore rimuove l'eventuale file temporaneo prima di rilanciare l'eccezione.
+- **Comportamento interno:** sotto `self._lock`, garantisce l'esistenza di `self.docs_dir`, ignora contenuti vuoti, estrae `os.path.basename(raw_name.strip()) or "document.txt"`, appende `.txt` se l'estensione non rientra in `ALLOWED_EXTENSIONS`, verifica il path confinement tramite `_resolve_confined_path` e scrive ogni file in modo atomico tramite `storage.file_utils.atomic_write_text(target_path, content)`.
 
 ### `list_documents`
 
@@ -648,7 +643,7 @@ def _read_text_file(fpath: str) -> str
 def load_documents_text(self, extra_text: str = "") -> str
 ```
 
-- `_read_text_file` legge i byte grezzi del file e tenta la decodifica in ordine `utf-8-sig` -> `cp1252`, ricorrendo infine a `utf-8` con `errors="replace"`.
+- `_read_text_file` delega a `storage.file_utils.read_text_with_fallback(fpath, encodings=("utf-8-sig", "cp1252"), fallback_errors="replace") or ""`.
 - `load_documents_text` raccoglie prima `extra_text.strip()` (se presente), poi scorre tutti i file ammessi in `self.docs_dir` in ordine alfabetico sotto `self._lock`, li legge con `_read_text_file` e li concatena con `"\n\n"`.
 
 ---

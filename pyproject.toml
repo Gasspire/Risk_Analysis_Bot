@@ -8,6 +8,10 @@ requires-python = ">=3.10"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+addopts = "-m 'not integration'"
+markers = [
+    "integration: live end-to-end tests requiring a running Ollama server and models",
+]
 
 [tool.coverage.run]
 source = ["."]
@@ -24,6 +28,12 @@ omit = [
 
 [tool.coverage.report]
 show_missing = true
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+"core/asset_extraction/__init__.py" = ["E402"]
 
 [tool.black]
 extend-exclude = '''

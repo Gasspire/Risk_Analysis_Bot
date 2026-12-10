@@ -1,15 +1,20 @@
 import logging
 import os
 import re
-import tempfile
 import threading
 from typing import Dict, List, Optional
+
+from storage.file_utils import (
+    ensure_safe_path,
+    read_text_with_fallback,
+    save_text_documents_confined,
+)
 
 logger = logging.getLogger(__name__)
 
 
 class SystemDocumentStore:
-    """Gestisce salvataggio, elenco, lettura ed eliminazione sicura dei documenti di sistema."""
+    """Manage safe storage, listing, reading, and deletion of system documents."""
 
     ALLOWED_EXTENSIONS = (".txt", ".md")
 
@@ -23,83 +28,33 @@ class SystemDocumentStore:
             if not sanitized_ws:
                 raise ValueError("Invalid workspace_id.")
             base_real = os.path.realpath(docs_dir)
-            ws_real = os.path.realpath(os.path.join(base_real, sanitized_ws))
-            try:
-                common = os.path.commonpath([base_real, ws_real])
-            except ValueError as exc:
-                raise ValueError("Invalid workspace_id path.") from exc
-            if common != base_real or ws_real == base_real:
-                raise ValueError("Invalid workspace_id path.")
-            self.docs_dir = ws_real
+            self.docs_dir = ensure_safe_path(
+                base_real, os.path.join(base_real, sanitized_ws)
+            )
         else:
             self.docs_dir = docs_dir
         os.makedirs(self.docs_dir, exist_ok=True)
 
     def _resolve_confined_path(self, safe_filename: str) -> Optional[str]:
         """Risolve il percorso reale verificando che resti strettamente dentro docs_dir."""
-        base_real = os.path.realpath(self.docs_dir)
-        target_real = os.path.realpath(os.path.join(base_real, safe_filename))
         try:
-            common = os.path.commonpath([base_real, target_real])
+            return ensure_safe_path(
+                self.docs_dir, os.path.join(self.docs_dir, safe_filename)
+            )
         except ValueError:
             return None
-        if common != base_real or target_real == base_real:
-            return None
-        return target_real
 
     def save_uploaded_documents(self, text_sources: List[Dict[str, str]]) -> int:
-        """
-        Salva i documenti caricati nella directory docs_dir.
-        Ogni elemento ha formato {"content": str, "source_name": str}.
-        Restituisce il numero di file salvati.
-        """
-        if not text_sources:
-            return 0
-
+        """Save uploaded documents into docs_dir and return the number of files written."""
         with self._lock:
-            os.makedirs(self.docs_dir, exist_ok=True)
-            saved_count = 0
-
-            for src in text_sources:
-                content = src.get("content", "").strip()
-                if not content:
-                    continue
-
-                raw_name = src.get("source_name", "document.txt")
-                safe_name = os.path.basename(raw_name.strip()) or "document.txt"
-                if not safe_name.lower().endswith(self.ALLOWED_EXTENSIONS):
-                    safe_name += ".txt"
-
-                target_path = self._resolve_confined_path(safe_name)
-                if not target_path:
-                    logger.warning(
-                        "Tentativo di salvataggio fuori dalla directory consentita bloccato: %s",
-                        raw_name,
-                    )
-                    continue
-
-                tmp_path: Optional[str] = None
-                try:
-                    with tempfile.NamedTemporaryFile(
-                        mode="w",
-                        encoding="utf-8",
-                        dir=self.docs_dir,
-                        delete=False,
-                        prefix=".tmp_",
-                    ) as handle:
-                        tmp_path = handle.name
-                        handle.write(content)
-                    os.replace(tmp_path, target_path)
-                except Exception:
-                    if tmp_path and os.path.exists(tmp_path):
-                        os.remove(tmp_path)
-                    raise
-                saved_count += 1
-
-            return saved_count
+            return save_text_documents_confined(
+                target_dir=self.docs_dir,
+                text_sources=text_sources,
+                allowed_extensions=self.ALLOWED_EXTENSIONS,
+            )
 
     def list_documents(self) -> List[str]:
-        """Restituisce l'elenco ordinato dei file .txt/.md presenti in docs_dir."""
+        """Return the sorted list of .txt/.md files in docs_dir."""
         with self._lock:
             if not os.path.exists(self.docs_dir):
                 return []
@@ -112,8 +67,8 @@ class SystemDocumentStore:
 
     def delete_document(self, filename: str) -> bool:
         """
-        Elimina un documento esistente in docs_dir in modo sicuro.
-        Blocca path traversal o nomi contenenti separatori di percorso.
+        Safely delete an existing document in docs_dir.
+        Blocks path traversal or filenames containing path separators.
         """
         if not filename or not filename.strip():
             return False
@@ -122,7 +77,7 @@ class SystemDocumentStore:
         safe_name = os.path.basename(stripped)
         if safe_name != stripped or safe_name in (".", ".."):
             logger.warning(
-                "Tentativo di eliminazione con percorso non valido bloccato: %s",
+                "Blocked deletion attempt with invalid path: %s",
                 filename,
             )
             return False
@@ -133,20 +88,18 @@ class SystemDocumentStore:
                 return False
 
             os.remove(target_path)
-            logger.info("Documento eliminato da docs_dir: %s", safe_name)
+            logger.info("Deleted document from docs_dir: %s", safe_name)
             return True
 
     @staticmethod
     def _read_text_file(fpath: str) -> str:
         """Legge un file di testo provando UTF-8 (con BOM) e fallback CP1252."""
-        with open(fpath, "rb") as handle:
-            raw = handle.read()
-        for encoding in ("utf-8-sig", "cp1252"):
-            try:
-                return raw.decode(encoding)
-            except UnicodeDecodeError:
-                continue
-        return raw.decode("utf-8", errors="replace")
+        return (
+            read_text_with_fallback(
+                fpath, encodings=("utf-8-sig", "cp1252"), fallback_errors="replace"
+            )
+            or ""
+        )
 
     def load_documents_text(self, extra_text: str = "") -> str:
         """

@@ -183,11 +183,10 @@ Principali variabili disponibili in `.env`:
 | `LLM_REQUEST_TIMEOUT` | `120` | Timeout HTTP (secondi) per le chiamate LLM |
 | `LLM_PARALLEL_ENABLED` | `false` | Abilita la valutazione parallela via thread (`true`/`false`) |
 | `LLM_MAX_WORKERS` | `2` | Numero massimo di worker concorrenti (`1`–`16`) |
-| `BASE_RAG_DIR` | `./base_rag_documents` | Directory base di fallback per `RAGEngine` standalone (alias legacy: `CORE_KB_DIR`; l'app Streamlit usa `workspaces/<id>/documents_rag`) |
+| `BASE_RAG_DIR` | `./base_rag_documents` | Directory dei documenti RAG base copiati automaticamente nei nuovi workspace (alias legacy: `CORE_KB_DIR`) |
 | `ASSET_DOCS_DIR` | `./system_documents` | Directory di default dei documenti architetturali per `AssetExtractor` standalone |
 | `CHROMA_PERSIST_DIR` | `./chroma_db` | Directory di default di persistenza ChromaDB per `RAGEngine` standalone |
 | `SESSION_FILE` | `session_backup.json` | Nome file di fallback per `SessionRepository` standalone |
-| `SESSIONS_DIR` | `./sessions` | Directory per modalità isolata `session_id` di `SessionRepository` |
 | `WORKSPACES_DIR` | `./workspaces` | Directory unificata usata dall'app Streamlit per i workspace isolati |
 | `CHATS_DIR` | `./chats` | Directory di default per `ChatRepository` standalone |
 | `DEFAULT_CONTEXT` | `""` | Contesto organizzativo iniziale precompilato nelle nuove sessioni |

@@ -9,16 +9,17 @@ from core.asset_extractor import AssetExtractor
 from core.llm_chains import LLMChainFactory
 from core.rag_engine import RAGEngine
 from core.risk_analyzer import RiskAnalyzer
-from llm_handler.executor import RiskAgentExecutor
+from llm_handler.executor import build_default_executor
 from models import SessionStateData
 from storage.chat_repository import ChatRepository
 from storage.session_repository import SessionRepository
 from ui import sidebar, tab_assets, tab_chat, tab_report
 from ui.helpers import (
-    clear_report_widget_keys,
     get_workspace_paths,
     refresh_conversational_context,
+    reset_workspace_ui_state,
     sanitize_workspace_id,
+    seed_workspace_rag_documents,
 )
 
 if hasattr(config, "configure_logging"):
@@ -37,6 +38,11 @@ def get_workspace_services(_chain_factory: LLMChainFactory, ws_id: str):
     ws_paths = get_workspace_paths(
         ws_id, getattr(config, "WORKSPACES_DIR", "./workspaces")
     )
+    seed_workspace_rag_documents(
+        rag_docs_dir=ws_paths["rag_documents_dir"],
+        chroma_dir=ws_paths["chroma_dir"],
+        base_rag_dir=getattr(config, "CORE_KB_DIR", "./base_rag_documents"),
+    )
     rag_engine = RAGEngine(
         persist_dir=ws_paths["chroma_dir"],
         core_kb_dir=ws_paths["rag_documents_dir"],
@@ -46,7 +52,7 @@ def get_workspace_services(_chain_factory: LLMChainFactory, ws_id: str):
         chain_factory=_chain_factory,
         docs_dir=ws_paths["system_documents_dir"],
     )
-    agent_executor = RiskAgentExecutor(
+    agent_executor = build_default_executor(
         chain_factory=_chain_factory,
         rag_engine=rag_engine,
         risk_analyzer=risk_analyzer,
@@ -74,21 +80,9 @@ repo = SessionRepository(filepath=ws_paths["session_file"])
 chat_repo = ChatRepository(chats_dir=ws_paths["chats_dir"])
 
 if st.session_state.get("loaded_workspace_id") != workspace_id:
-    clear_report_widget_keys(st.session_state)
-    for _key in (
-        "asset_extraction_mode_selector",
-        "rag_sources_cache",
-        "chat_select_box",
-        "rename_chat_title_input",
-        "new_chat_name_input",
-        "manual_new_asset_input",
-        "manual_new_asset_desc",
-        "ollama_health",
-    ):
-        st.session_state.pop(_key, None)
+    reset_workspace_ui_state(st.session_state)
     st.session_state.state_data = repo.load(config.DEFAULT_CONTEXT)
     st.session_state.loaded_workspace_id = workspace_id
-    st.session_state.pop("current_chat", None)
 
 state: SessionStateData = st.session_state.state_data
 chats = chat_repo.list_chats()
@@ -107,7 +101,9 @@ if st.session_state.get("current_chat") not in chats:
         repo.save(state)
 
 st.title("Risk Assessment Copilot")
-sidebar.render_sidebar(state, repo, chat_repo, rag, extractor, chats, workspace_id)
+sidebar.render_sidebar(
+    state, repo, chat_repo, rag, extractor.document_store, chats, workspace_id
+)
 
 t_chat, t_report, t_assets = st.tabs(
     ["Assistente Analisi (Chat)", "Report Minacce", "Asset Estratti"]

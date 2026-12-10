@@ -180,7 +180,7 @@ def test_synthesize_reasoning_success_and_fallback(mock_rag_engine):
     )
     assert (
         analyzer.synthesize_reasoning("Threat X", "Likelihood", 3, [])
-        == "Errore di calcolo nella sintesi."
+        == "Calculation error during synthesis."
     )
 
 
@@ -207,7 +207,7 @@ def test_evaluate_single_threat_preserves_scores_on_error(
     assert out.likelihood == 4
     assert out.impact == 5
     assert out.risk_factor == 20
-    assert "[ERRORE VALUTAZIONE LLM]" in out.likelihood_reasoning
+    assert "[LLM EVALUATION ERROR]" in out.likelihood_reasoning
     assert out.status == EvaluationStatus.ERROR
     assert out.error_message is not None and "Ollama timeout" in out.error_message
 
@@ -236,7 +236,7 @@ def test_evaluate_single_threat_preserves_scores_on_error(
     assert out_i.likelihood == 4
     assert out_i.impact == 5
     assert out_i.risk_factor == 20
-    assert "[ERRORE VALUTAZIONE LLM]" in out_i.impact_reasoning
+    assert "[LLM EVALUATION ERROR]" in out_i.impact_reasoning
     assert out_i.status == EvaluationStatus.ERROR
     assert out_i.error_message is not None and "Impact timeout" in out_i.error_message
 
@@ -487,7 +487,7 @@ def test_evaluate_single_and_list_of_threats_single_and_multi_iterations(
 def test_classify_security_measures_fast_path_and_flexible_matching(mock_rag_engine):
     analyzer, cls_chain, _, _, _ = _make_analyzer(mock_rag_engine)
 
-    for empty_val in ("", "None", "N/D", "n/a", "Nessuna"):
+    for empty_val in ("", "None", "N/D", "n/a"):
         prev, mit = analyzer.classify_security_measures("Brute Force", "API", empty_val)
         assert (prev, mit) == ("None", "None")
 

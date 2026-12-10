@@ -1,6 +1,8 @@
 from unittest.mock import MagicMock, patch
+import pytest
 import models
 from core.llm_chains import LLMChainFactory
+from core.llm_utils import invoke_with_retry
 
 
 @patch("core.llm_chains.ChatOllama")
@@ -123,3 +125,16 @@ def test_chain_builders(mock_chat_ollama):
     assert factory.get_contextual_asset_extraction_chain() is not None
 
     assert mock_llm.with_structured_output.call_count == 8
+
+
+def test_invoke_with_retry_handles_transient_error_and_none():
+    chain = MagicMock()
+    chain.invoke.side_effect = [RuntimeError("Transient"), "ok"]
+    assert invoke_with_retry(chain, {"k": "v"}, max_retries=2) == "ok"
+    assert chain.invoke.call_count == 2
+
+    chain_none = MagicMock()
+    chain_none.invoke.return_value = None
+    with pytest.raises(ValueError, match="empty structured output"):
+        invoke_with_retry(chain_none, {}, max_retries=1)
+    assert invoke_with_retry(chain_none, {}, max_retries=1, allow_none=True) is None

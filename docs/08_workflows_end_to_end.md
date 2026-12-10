@@ -38,7 +38,7 @@ Garantisce che ogni utente o progetto operi in una sandbox completamente isolata
 1. **Inizializzazione logging e servizio LLM condiviso:** `app.py` configura il logging e ottiene una singola istanza globale di `LLMChainFactory` tramite `@st.cache_resource` (`get_core_services()`).
 2. **Risoluzione del `workspace_id`:** legge `st.query_params.get("workspace")` e lo valida con `sanitize_workspace_id` (`[A-Za-z0-9_-]`, lunghezza `3..64`). Se assente o non valido, riutilizza `st.session_state.get("workspace_id")` oppure genera un nuovo ID `ws-<8_hex_chars>` tramite `uuid.uuid4().hex[:8]`, sincronizzando infine `st.query_params["workspace"]`.
 3. **Istanziazione dei servizi isolati:** `get_workspace_services(chain_factory, workspace_id)` (cached per `ws_id` con `max_entries=16, ttl=3600`) calcola i path confinati tramite `get_workspace_paths` e istanzia `RAGEngine(persist_dir=ws_paths["chroma_dir"], core_kb_dir=ws_paths["rag_documents_dir"])`, `RiskAnalyzer`, `AssetExtractor(docs_dir=ws_paths["system_documents_dir"])` e `RiskAgentExecutor`.
-4. **Reset controllato al cambio workspace:** se `st.session_state.get("loaded_workspace_id") != workspace_id`, `app.py` esegue `clear_report_widget_keys(st.session_state)`, rimuove le chiavi UI transitorie (`asset_extraction_mode_selector`, `rag_sources_cache`, `chat_select_box`, `ollama_health`, `current_chat`, ecc.) e carica `SessionStateData` da `SessionRepository(ws_paths["session_file"]).load(config.DEFAULT_CONTEXT)`.
+4. **Reset controllato al cambio workspace:** se `st.session_state.get("loaded_workspace_id") != workspace_id`, `app.py` esegue `reset_workspace_ui_state(st.session_state)` (che pulisce `l_*`/`i_*` e le chiavi UI attive `asset_extraction_mode_selector`, `chat_select_box`, `ollama_health`, `current_chat`, ecc.) e carica `SessionStateData` da `SessionRepository(ws_paths["session_file"]).load(config.DEFAULT_CONTEXT)`.
 5. **Bootstrap della chat attiva:** `chat_repo.list_chats()` elenca le conversazioni ordinate per `mtime` decrescente. Se non esistono chat, crea `"Chat_Iniziale"` (se `state.chat_history` non è vuota) oppure `"Chat_1"`. Al cambio di chat attiva in questa fase, chiama `refresh_conversational_context(state)` e salva.
 6. **Healthcheck Ollama:** nella sidebar, `_render_ollama_status()` verifica `GET <BASE_URL>/api/tags` con `check_ollama_health` controllando la presenza di `MODEL_NAME` e `EMBEDDING_MODEL`.
 
@@ -85,15 +85,15 @@ Consente all'analista di configurare il contesto organizzativo, le regole custom
 
 ### Moduli e Funzioni Coinvolte
 - [`ui/sidebar.py`](../ui/sidebar.py): `render_sidebar`, `_render_threats_importer`, `_render_system_documents_manager`.
-- [`ui/helpers.py`](../ui/helpers.py): `decode_uploaded_text`, `parse_and_validate_threats_json`, `save_workspace_rag_documents`, `refresh_conversational_context`, `clear_report_widget_keys`.
-- [`core/rag_engine.py`](../core/rag_engine.py): `RAGEngine.add_documents_from_texts`, `RAGEngine.list_sources`.
+- [`ui/helpers.py`](../ui/helpers.py): `decode_uploaded_text`, `parse_and_validate_threats_json`, `refresh_conversational_context`, `clear_report_widget_keys`.
+- [`core/rag_engine.py`](../core/rag_engine.py): `RAGEngine.add_and_persist_documents`, `RAGEngine.save_source_documents`, `RAGEngine.list_sources`.
 - [`core/asset_extractor.py`](../core/asset_extractor.py): `AssetExtractor.save_uploaded_documents`, `AssetExtractor.list_documents`.
 - [`storage/session_repository.py`](../storage/session_repository.py): `SessionRepository.save`.
 
 ### Passaggi Passo-Passo
 1. **Contesto Generale e Regole Custom:** l'analista compila nella sidebar `Contesto Generale:`, `Regole Likelihood:` e `Regole Impact:`, oltre al `Numero Iterazioni per Minaccia` (`1..10`). Ogni modifica aggiorna `SessionStateData` e invoca `repository.save(state)`.
 2. **Importazione JSON Minacce:** l'analista carica un file `.json` (array `[...]` oppure oggetto `{"threats": [...]}`) e preme `"Importa Minacce"`. `parse_and_validate_threats_json` valida ogni singolo elemento isolando eventuali record invalidi e riassegnando ID duplicati tramite UUID. In caso di successo sostituisce `state.assessment_results`, chiama `refresh_conversational_context(state)` e `clear_report_widget_keys(st.session_state)`, salva e riesegue `st.rerun()`.
-3. **Caricamento Documenti RAG (`.txt`, `.md`):** l'analista seleziona uno o più file di policy/standard/procedure e preme `"Aggiorna Contesto RAG"`. I byte vengono decodificati con `decode_uploaded_text`, indicizzati nel vector store ChromaDB del workspace tramite `rag_engine.add_documents_from_texts(text_sources)` (rimuovendo prima eventuali chunk obsoleti della stessa sorgente) e salvati su disco in `ws_paths["rag_documents_dir"]` tramite `save_workspace_rag_documents`.
+3. **Caricamento Documenti RAG (`.txt`, `.md`):** l'analista seleziona uno o più file di policy/standard/procedure e preme `"Aggiorna Contesto RAG"`. I byte vengono decodificati con `decode_uploaded_text` e passati a `rag_engine.add_and_persist_documents(text_sources)`, che indicizza i chunk nel vector store ChromaDB del workspace (rimuovendo prima eventuali chunk obsoleti della stessa sorgente) e salva i file sorgente su disco in `ws_paths["rag_documents_dir"]` tramite `RAGEngine.save_source_documents`.
 4. **Caricamento Documenti di Sistema (`.txt`, `.md`):** tramite `_render_system_documents_manager`, i file vengono salvati atomicamente in `ws_paths["system_documents_dir"]` con `asset_extractor.save_uploaded_documents(sys_sources)`.
 
 ### Stati `BotStateEnum` Attraversati
@@ -134,9 +134,8 @@ sequenceDiagram
 
     Analyst->>Helpers: Upload .txt/.md RAG + click "Aggiorna Contesto RAG"
     Helpers->>Helpers: decode_uploaded_text(bytes)
-    Analyst->>RAG: add_documents_from_texts(text_sources)
-    RAG-->>Analyst: numero chunk indicizzati
-    Analyst->>Helpers: save_workspace_rag_documents(rag_docs_dir, text_sources)
+    Analyst->>RAG: add_and_persist_documents(text_sources)
+    RAG-->>Analyst: numero chunk indicizzati + file salvati in documents_rag
 
     Analyst->>Extractor: Upload .txt/.md + save_uploaded_documents(sys_sources)
     Extractor-->>Analyst: numero file salvati in system_documents/
@@ -159,12 +158,12 @@ Permette di valutare una nuova minaccia da zero in modo guidato tramite conversa
 
 ### Passaggi Passo-Passo
 1. **Avvio dal stato `IDLE`:** l'analista invia un messaggio (es. `"Could we analyze Disclosure of Information?"`). `intent_chain` classifica l'intento come `IntentType.SINGLE_THREAT_ANALYSIS` ed estrae eventuali entità iniziali (`threat_name`, `affected_assets`, `security_measures`).
-2. **Raccolta parametri mancanti (`AWAITING_THREAT_DETAILS`):** se uno o più dei 3 campi mancano, `handle_single_threat_analysis` invoca `STATE_EXTRACTOR_PROMPT` (`StateExtractionSchema`) e salva i valori parziali in `state.pending_threat`. Imposta `state.bot_state = BotStateEnum.AWAITING_THREAT_DETAILS` e restituisce l'elenco dei parametri mancanti. Nei turni successivi `RiskAgentExecutor` rileva `has_pending == True` e instrada direttamente a `handle_single_threat_analysis` senza chiamare `intent_chain`.
-   - Se l'utente dichiara l'assenza di misure (es. `"None"`, `"nessuna"`), `_is_explicit_no_measures` valorizza `security_measures = "None"`.
+2. **Raccolta parametri mancanti (`AWAITING_THREAT_DETAILS`):** se uno o più dei 3 campi mancano, `handle_single_threat_analysis` invoca `STATE_EXTRACTOR_PROMPT` (`StateExtractionSchema`) e salva i valori parziali in `state.pending_threat`. Imposta `state.bot_state = BotStateEnum.AWAITING_THREAT_DETAILS` e restituisce l'elenco dei parametri mancanti. Nei turni successivi `RiskAgentExecutor` rileva `state.active_intent() == IntentType.SINGLE_THREAT_ANALYSIS` e instrada direttamente a `SingleThreatHandler` senza chiamare `intent_chain`.
+   - Se l'utente dichiara l'assenza di misure (es. `"None"`, `"no security measures"`), `_is_explicit_no_measures` valorizza `security_measures = "None"`.
    - Se l'utente invia un comando di annullamento (`CANCEL_PHRASES`), `cancel_active_flow(state)` scarta `pending_threat` e torna a `IDLE`.
 3. **Riepilogo e conferma (`AWAITING_THREAT_CONFIRMATION`):** appena tutti e 3 i parametri sono presenti, lo stato passa ad `AWAITING_THREAT_CONFIRMATION` e mostra `_format_confirmation_recap`.
    - Se l'utente modifica un parametro (es. cambiando le misure), `_extract_parameters` aggiorna `state.pending_threat` e mostra un recap aggiornato rimanendo in `AWAITING_THREAT_CONFIRMATION`.
-   - Se l'utente conferma (`_is_confirm_command`, es. `"confirm"`, `"conferma"`, `"ok"`), viene chiamato `_execute_single_threat_analysis`.
+   - Se l'utente conferma (`_is_confirm_command`, es. `"confirm"`, `"yes"`, `"ok"`), viene chiamato `_execute_single_threat_analysis`.
 4. **Valutazione e persistenza:** `_execute_single_threat_analysis` azzera `pending_threat`, riporta `bot_state` a `IDLE`, crea un nuovo `ThreatRecord` con UUID e chiama `risk_analyzer.evaluate_single_threat(...)`. Il record valutato viene accodato a `state.assessment_results`. `tab_chat.py` pulisce `l_*`/`i_*`, salva chat e sessione.
 
 ### Stati `BotStateEnum` Attraversati
@@ -191,7 +190,7 @@ sequenceDiagram
     Handler-->>User: Richiesta campi mancanti (bot_state = AWAITING_THREAT_DETAILS)
 
     User->>Exec: "Customer database, protected by TLS and RBAC"
-    Exec->>Exec: has_pending=True (bypassa intent_chain)
+    Exec->>Exec: active_intent=SINGLE_THREAT_ANALYSIS (bypassa intent_chain)
     Exec->>Handler: _extract_parameters(STATE_EXTRACTOR_PROMPT)
     Handler-->>User: Recap parametri e richiesta conferma (bot_state = AWAITING_THREAT_CONFIRMATION)
 
@@ -213,13 +212,13 @@ Esegue la valutazione automatica su tutte le minacce presenti in `state.assessme
 - Server Ollama disponibile.
 
 ### Moduli e Funzioni Coinvolte
-- **Via UI:** [`ui/tab_report.py`](../ui/tab_report.py) (`render_report_tab`, `_run_batch_evaluation`), [`ui/helpers.py`](../ui/helpers.py) (`supports_kwarg`, `clear_report_widget_keys`).
+- **Via UI:** [`ui/tab_report.py`](../ui/tab_report.py) (`render_report_tab`, `_run_batch_evaluation`), [`ui/helpers.py`](../ui/helpers.py) (`clear_report_widget_keys`).
 - **Via Chat:** [`llm_handler/executor.py`](../llm_handler/executor.py) (`IntentType.BATCH_ASSESSMENT`), [`llm_handler/handlers/batch.py`](../llm_handler/handlers/batch.py) (`handle_batch_assessment`).
 - **Core:** [`core/risk_analyzer.py`](../core/risk_analyzer.py) (`evaluate_list_of_threats`, `evaluate_single_threat`, `classify_security_measures`, `evaluate_likelihood`, `evaluate_impact`, `_consolidate_dimension`, `_select_conservative_mode`, `synthesize_reasoning`).
 
 ### Passaggi Passo-Passo
 1. **Trigger del Batch:**
-   - *Via UI (`ui/tab_report.py`):* l'analista preme `"Esegui Valutazione Automatica (LLM) su tutte le minacce"`. `_run_batch_evaluation` crea `st.progress(0.0)` e `status_text` e invoca `risk_analyzer.evaluate_list_of_threats(..., progress_callback=_on_progress)` (verificato con `supports_kwarg`, altrimenti fallback iterativo su `evaluate_single_threat`).
+   - *Via UI (`ui/tab_report.py`):* l'analista preme `"Esegui Valutazione Automatica (LLM) su tutte le minacce"`. `_run_batch_evaluation` crea `st.progress(0.0)` e `status_text` e invoca `risk_analyzer.evaluate_list_of_threats(..., progress_callback=_on_progress)` (garantito da `RiskAnalyzerProtocol`).
    - *Via Chat (`llm_handler/handlers/batch.py`):* `intent_chain` riconosce `BATCH_ASSESSMENT` e `handle_batch_assessment` invoca `evaluate_list_of_threats(...)` senza callback UI.
 2. **Pipeline per ogni `ThreatRecord` in `evaluate_single_threat`:**
    - **Classificazione misure:** `classify_security_measures` interroga il RAG (`retrieve_context`) e invoca `classification_chain`, validando contro allucinazioni tramite `_measure_matches` (substring, acronimo o >=60% token match). In assenza di misure restituisce `("None", "None")`; su errore usa fallback conservativo `(measures, measures)`.
@@ -280,15 +279,15 @@ Consente di rieseguire la valutazione LLM solo su un sottoinsieme di `state.asse
 
 ### Moduli e Funzioni Coinvolte
 - [`llm_handler/executor.py`](../llm_handler/executor.py): `RiskAgentExecutor.process_message` (`IntentType.REEVALUATE_FILTERED`).
-- [`llm_handler/handlers/reevaluate.py`](../llm_handler/handlers/reevaluate.py): `handle_reevaluate_filtered`, `_resolve_filter_keyword`, `filter_threats_by_condition`, `_NUMERIC_FILTER_PATTERN`.
-- [`llm_handler/handlers/schemas.py`](../llm_handler/handlers/schemas.py): `ReevaluateExtractionSchema`.
+- [`llm_handler/handlers/reevaluate.py`](../llm_handler/handlers/reevaluate.py) & [`llm_handler/handlers/threat_filter.py`](../llm_handler/handlers/threat_filter.py): `handle_reevaluate_filtered`, `resolve_filter_keyword`, `filter_threats_by_condition`, `match_threats_for_reevaluation`, `_NUMERIC_FILTER_PATTERN`.
+- [`core/schemas.py`](../core/schemas.py): `ReevaluateExtractionSchema` (re-esportato anche in `llm_handler/handlers/schemas.py`).
 - [`core/risk_analyzer.py`](../core/risk_analyzer.py): `RiskAnalyzer.evaluate_list_of_threats`.
 
 ### Passaggi Passo-Passo
 1. **Routing ed estrazione regole temporanee:** `intent_chain` classifica la richiesta come `REEVALUATE_FILTERED` estraendo eventuali `filter_target`, `filter_value`, `filter_condition` o `affected_assets`. Successivamente `handle_reevaluate_filtered` invoca `REEVALUATE_EXTRACTOR_PROMPT` (`ReevaluateExtractionSchema`) per estrarre `filter_keyword`, `additional_rule_l`, `additional_rule_i` e `general_observation`.
 2. **Costruzione ed esecuzione dei filtri:**
-   - **Filtro testuale:** `_resolve_filter_keyword` ricava le keyword, scartando stopword (`_FILTER_STOPWORDS`) e termini metrici di disturbo (`_METRIC_NOISE_WORDS`) se presente anche un filtro numerico. Ogni keyword viene cercata nel campo `target_field` (se limitato a `affected_assets`, `threat` o `security_measures`) oppure nella concatenazione di tutti e tre, con word-boundary per token brevi (`<= 4` caratteri) e gestione del plurale inglese (`-s`).
-   - **Filtro numerico:** `filter_threats_by_condition` applica `_NUMERIC_FILTER_PATTERN` supportando gli operatori `>=`, `<=`, `==`, `=`, `>`, `<` su `impact`/`impatto`, `likelihood`/`probabilità`/`verosimiglianza` e `risk_factor`/`fattore di rischio`/`rischio` (in logica AND se presenti più condizioni).
+   - **Filtro testuale:** `resolve_filter_keyword` (`threat_filter.py`) ricava le keyword, scartando stopword (`_FILTER_STOPWORDS`) e termini metrici di disturbo (`_METRIC_NOISE_WORDS`) se presente anche un filtro numerico. Ogni keyword viene cercata nel campo `target_field` (se limitato a `affected_assets`, `threat` o `security_measures`) oppure nella concatenazione di tutti e tre, con word-boundary per token brevi (`<= 4` caratteri) e gestione del plurale inglese (`-s`).
+   - **Filtro numerico:** `filter_threats_by_condition` applica `_NUMERIC_FILTER_PATTERN` supportando gli operatori `>=`, `<=`, `==`, `=`, `>`, `<` su `impact`, `likelihood` e `risk_factor`/`risk factor` (in logica AND se presenti più condizioni).
    - Se presenti entrambi i filtri (keyword + condizione numerica), i due criteri vengono combinati in intersezione.
    - Se nessun record soddisfa i criteri, viene restituito un messaggio informativo senza eseguire chiamate LLM.
 3. **Valutazione con regole temporanee:** costruisce `temp_general_context`, `temp_rules_l` e `temp_rules_i` concatenando alle regole permanenti dello stato le eventuali osservazioni/regole estratte (senza modificare `state.general_context` o `state.custom_rules_*`).
@@ -335,23 +334,23 @@ Permette all'analista di aprire una sessione di discussione dedicata a una speci
 
 ### Moduli e Funzioni Coinvolte
 - [`llm_handler/executor.py`](../llm_handler/executor.py): `RiskAgentExecutor.process_message`, `is_cancel_command`, `cancel_active_flow`.
-- [`llm_handler/handlers/discuss.py`](../llm_handler/handlers/discuss.py): `handle_discuss_modify`, `_resolve_discussion_target`, `_find_matching_threats`, `_resolve_candidate_selection`, `_is_direct_close_command`, `_apply_discussion_changes`, `_format_threat_state`, `_format_final_discussion_summary`.
-- [`llm_handler/handlers/schemas.py`](../llm_handler/handlers/schemas.py): `DiscussModifySchema` (16 campi).
+- [`llm_handler/handlers/discuss.py`](../llm_handler/handlers/discuss.py), [`llm_handler/handlers/threat_resolver.py`](../llm_handler/handlers/threat_resolver.py), [`llm_handler/handlers/change_applier.py`](../llm_handler/handlers/change_applier.py), [`llm_handler/formatting.py`](../llm_handler/formatting.py): `handle_discuss_modify`, `resolve_discussion_target`, `find_matching_threats`, `resolve_candidate_selection`, `_is_direct_close_command`, `apply_discussion_changes`, `format_threat_state`, `format_final_discussion_summary`.
+- [`core/schemas.py`](../core/schemas.py): `DiscussModifySchema` (16 campi; re-esportato anche in `llm_handler/handlers/schemas.py`).
 - [`core/risk_analyzer.py`](../core/risk_analyzer.py): `RiskAnalyzer.evaluate_single_threat`, `RiskAnalyzer.classify_security_measures`.
 - [`models.py`](../models.py): `ThreatRecord.update_scores`.
 
 ### Passaggi Passo-Passo
-1. **Ricerca e disambiguazione (`_resolve_discussion_target`):**
-   - Partendo da `IDLE`, `_find_matching_threats` cerca la minaccia in `state.assessment_results` con priorità: corrispondenza esatta → substring → parole significative (>3 caratteri, escludendo `_THREAT_STOP_WORDS`).
-   - **Più match (`len(matches) > 1`):** salva gli ID in `state.pending_discussion_candidates` e la richiesta originale in `state.pending_discussion_input`, passa allo stato `BotStateEnum.AWAITING_THREAT_SELECTION` e presenta l'elenco numerato all'utente. Al turno successivo (`has_pending_selection == True`), `_resolve_candidate_selection` risolve la scelta per indice (`1`, `#2`) o per nome, quindi promuove il record selezionato riutilizzando `pending_discussion_input`.
+1. **Ricerca e disambiguazione (`resolve_discussion_target` in `threat_resolver.py`):**
+   - Partendo da `IDLE`, `find_matching_threats` cerca la minaccia in `state.assessment_results` con priorità: corrispondenza esatta → substring → parole significative (>3 caratteri, escludendo `_THREAT_STOP_WORDS`).
+   - **Più match (`len(matches) > 1`):** salva gli ID in `state.pending_discussion_candidates` e la richiesta originale in `state.pending_discussion_input`, passa allo stato `BotStateEnum.AWAITING_THREAT_SELECTION` e presenta l'elenco numerato all'utente. Al turno successivo (`state.active_intent() == IntentType.DISCUSS_MODIFY`), `resolve_candidate_selection` risolve la scelta per indice (`1`, `#2`) o per nome, quindi promuove il record selezionato riutilizzando `pending_discussion_input`.
    - **Match singolo:** imposta `state.active_threat_id = target.id`, salva una copia profonda in `state.active_threat_backup = target.model_copy(deep=True)` e transita in `BotStateEnum.DISCUSSING_THREAT`.
 2. **Ciclo di discussione e modifica (`DISCUSSING_THREAT`):**
-   - A ogni turno successivo (`has_active_discussion == True`), `RiskAgentExecutor` instrada direttamente a `handle_discuss_modify` saltando `intent_chain`.
-   - **Chiusura diretta (`_is_direct_close_command`):** se l'utente invia una frase di chiusura (es. `"confirm"`, `"conferma"`, `"save"`, `"salva"`, `"chiudi"`, `"done"`), chiude la discussione, azzera `active_threat_id`/`active_threat_backup`, torna a `IDLE` e mostra `_format_final_discussion_summary` con il diff rispetto al backup.
-   - **Annullamento e rollback (`is_cancel_command`):** se l'utente digita `"cancel"`, `"annulla"`, `"esci"`, ecc., `RiskAgentExecutor` intercetta prima dell'handler e chiama `cancel_active_flow(state)`, che ripristina `state.active_threat_backup.model_copy(deep=True)` nella lista `assessment_results`, scarta le modifiche intermedie e riporta `bot_state` a `IDLE`.
-   - **Elaborazione modifiche (`DISCUSS_MODIFY_PROMPT` → `_apply_discussion_changes`):**
+   - A ogni turno successivo (`state.active_intent() == IntentType.DISCUSS_MODIFY`), `RiskAgentExecutor` instrada direttamente a `DiscussModifyHandler` saltando `intent_chain`.
+   - **Chiusura diretta (`_is_direct_close_command`):** se l'utente invia una frase di chiusura (es. `"confirm"`, `"close"`, `"save"`, `"done"`, `"finish"`), chiude la discussione, azzera `active_threat_id`/`active_threat_backup`, torna a `IDLE` e mostra `format_final_discussion_summary` (`formatting.py`) con il diff rispetto al backup.
+   - **Annullamento e rollback (`is_cancel_command`):** se l'utente digita `"cancel"`, `"abort"`, `"exit"`, ecc., `RiskAgentExecutor` intercetta prima dell'handler e chiama `cancel_active_flow(state)`, che ripristina `state.active_threat_backup.model_copy(deep=True)` nella lista `assessment_results`, scarta le modifiche intermedie e riporta `bot_state` a `IDLE`.
+   - **Elaborazione modifiche (`DISCUSS_MODIFY_PROMPT` → `apply_discussion_changes` in `change_applier.py`):**
      - L'LLM restituisce un oggetto `DiscussModifySchema` a 16 campi.
-     - Se vengono modificati `affected_assets`, `security_measures`, `preventive_measures`, `mitigative_measures` o fornite `additional_rule_l`/`additional_rule_i`/`general_observation` (e non viene imposto un punteggio manuale in conflitto), `_apply_discussion_changes` invoca `risk_analyzer.evaluate_single_threat` **selettivamente** solo per le dimensioni impattate (`eval_likelihood` e/o `eval_impact`) e riclassifica le misure solo se necessario (`reclassify_measures`).
+     - Se vengono modificati `affected_assets`, `security_measures`, `preventive_measures`, `mitigative_measures` o fornite `additional_rule_l`/`additional_rule_i`/`general_observation` (e non viene imposto un punteggio manuale in conflitto), `apply_discussion_changes` invoca `risk_analyzer.evaluate_single_threat` **selettivamente** solo per le dimensioni impattate (`eval_likelihood` e/o `eval_impact`) e riclassifica le misure solo se necessario (`reclassify_measures`).
      - Se l'utente specifica un punteggio manuale (`updated_likelihood` / `updated_impact`, o fallback da `entities["target_parameter"]` + `entities["suggested_score"]` quando non c'è stato ricalcolo), chiama `target_record.update_scores(..., status=EvaluationStatus.EVALUATED, clear_error=True)`.
      - Aggiorna opzionalmente `likelihood_reasoning` / `impact_reasoning`.
      - Se `parsed.is_finished` è `True` (e non si è verificato un errore di rivalutazione LLM), salva e chiude la discussione tornando a `IDLE`.
@@ -364,7 +363,7 @@ Permette all'analista di aprire una sessione di discussione dedicata a una speci
 - Avvio con modifica manuale: `"I disagree with the likelihood score for 'Ransomware attack', it should be 2 because our staff is well trained."`
 - Richiesta spiegazione: `"Why was the impact of Denial of Service evaluated as 4? Explain the reasoning."`
 - Aggiunta misura in discussione: `"Add MFA to the security measures and re-evaluate"`
-- Salvataggio / Annullamento: `"confirm"` / `"annulla"`
+- Salvataggio / Annullamento: `"confirm"` / `"cancel"`
 
 ```mermaid
 sequenceDiagram
@@ -375,24 +374,24 @@ sequenceDiagram
 
     User->>Exec: "Change the impact score to 3 for 'Credential theft'"
     Exec->>Discuss: handle_discuss_modify
-    Discuss->>Discuss: _find_matching_threats
+    Discuss->>Discuss: find_matching_threats
     alt Più minacce trovate
         Discuss-->>User: Elenco numerato (bot_state = AWAITING_THREAT_SELECTION)
         User->>Exec: "1"
-        Exec->>Discuss: _resolve_candidate_selection -> crea active_threat_backup (bot_state = DISCUSSING_THREAT)
+        Exec->>Discuss: resolve_candidate_selection -> crea active_threat_backup (bot_state = DISCUSSING_THREAT)
     else Match unico
         Discuss->>Discuss: Crea active_threat_backup (bot_state = DISCUSSING_THREAT)
     end
     Discuss->>Discuss: DISCUSS_MODIFY_PROMPT -> DiscussModifySchema
-    Discuss->>Discuss: _apply_discussion_changes (ricalcolo selettivo o update_scores)
-    Discuss-->>User: Stato aggiornato + footer conferma/annulla
+    Discuss->>Discuss: apply_discussion_changes (ricalcolo selettivo o update_scores)
+    Discuss-->>User: Stato aggiornato + footer confirm/cancel
 
-    alt Analista conferma ("confirm" / "conferma")
+    alt Analista conferma ("confirm")
         User->>Exec: "confirm"
-        Exec->>Discuss: _is_direct_close_command -> _format_final_discussion_summary(diff)
+        Exec->>Discuss: _is_direct_close_command -> format_final_discussion_summary(diff)
         Discuss-->>User: Riepilogo modifiche applicate (bot_state = IDLE)
-    else Analista annulla ("annulla" / "cancel")
-        User->>Exec: "annulla"
+    else Analista annulla ("cancel")
+        User->>Exec: "cancel"
         Exec->>Exec: cancel_active_flow -> ripristina active_threat_backup
         Exec-->>User: Modifiche scartate, rollback completato (bot_state = IDLE)
     end
@@ -458,7 +457,7 @@ Consente di estrarre automaticamente un inventario normalizzato e deduplicato di
 - Server Ollama online (`MODEL_NAME`; per la modalità `clustering` e per la deduplica semantica anche `EMBEDDING_MODEL` e il modello spaCy `en_core_web_sm`).
 
 ### Moduli e Funzioni Coinvolte
-- **Via UI:** [`ui/tab_assets.py`](../ui/tab_assets.py) (`render_assets_tab`), [`ui/helpers.py`](../ui/helpers.py) (`merge_extracted_assets`, `supports_kwarg`).
+- **Via UI:** [`ui/tab_assets.py`](../ui/tab_assets.py) (`render_assets_tab`), [`ui/helpers.py`](../ui/helpers.py) (`merge_extracted_assets`).
 - **Via Chat:** [`llm_handler/executor.py`](../llm_handler/executor.py) (`IntentType.ASSET_EXTRACT`), [`llm_handler/handlers/asset_extract.py`](../llm_handler/handlers/asset_extract.py) (`handle_asset_extract`).
 - **Core:** [`core/asset_extractor.py`](../core/asset_extractor.py) (`AssetExtractor.extract_assets_pipeline`), [`core/asset_extraction/contextual_strategy.py`](../core/asset_extraction/contextual_strategy.py), [`core/asset_extraction/clustering_strategy.py`](../core/asset_extraction/clustering_strategy.py), [`core/asset_extraction/deduplicator.py`](../core/asset_extraction/deduplicator.py).
 
@@ -468,7 +467,7 @@ Consente di estrarre automaticamente un inventario normalizzato e deduplicato di
 3. **Esecuzione della strategia scelta:**
    - **Modalità `contextual` (`ContextualAssetStrategy`):** suddivide il testo in chunk (`chunk_size=2500`, `chunk_overlap=300`), invoca l'LLM su ogni chunk con retry `tenacity` per estrarre direttamente nomi canonici e descrizioni contestuali (supportando documenti in qualsiasi lingua), traccia eventuali `failed_chunks`, e infine applica `AssetDeduplicator.deduplicate_records` (normalizzazione lessicale + similarità coseno `0.86`).
    - **Modalità `clustering` (`ClusteringAssetStrategy`):** estrae sostantivi e sintagmi nominali candidati tramite spaCy (`extract_candidate_nouns`), calcola embedding L2-normalizzati, applica Spherical K-Means selezionando `k` ottimale tramite Silhouette Score (`cluster_kmeans_optimal`), filtra per coesione interna (`filter_clusters_by_cohesion`), fonde cluster simili (`merge_similar_clusters`), seleziona gli asset proteggibili tramite LLM (`select_asset_clusters_with_llm`), deduplica i nomi (`deduplicate_names`) e genera le descrizioni contestuali (`generate_asset_descriptions`).
-4. **Merge nell'inventario di sessione:** gli asset estratti vengono uniti a `state.extracted_assets` in modo case-insensitive (`merge_extracted_assets` in UI, loop equivalente in `handle_asset_extract`), evitando duplicati e arricchendo eventuali descrizioni mancanti o segnaposto (`"Descrizione non disponibile."`).
+4. **Merge nell'inventario di sessione:** sia `handle_asset_extract` sia `merge_extracted_assets` (`ui/helpers.py`) delegano a `merge_asset_records` (`core/asset_extraction/deduplicator.py`) per unire gli asset case-insensitively ed arricchire eventuali descrizioni segnaposto (`_PLACEHOLDER_DESCRIPTIONS`, inclusa `DEFAULT_UNAVAILABLE_DESCRIPTION`).
 5. **Persistenza e report:** in UI il risultato viene salvato via `repository.save(state)` e mostrato con banner di riepilogo; in chat viene stampato il riepilogo metrico specifico della strategia eseguita.
 
 ### Stati `BotStateEnum` Attraversati
@@ -525,7 +524,7 @@ Garantisce il controllo finale dell'analista umano sui punteggi generati dall'LL
 
 ### Passaggi Passo-Passo
 1. **Revisione e Override nel Tab Report (`ui/tab_report.py`):**
-   - Le minacce vengono ordinate per `risk_factor` decrescente. Eventuali record con `_is_error_record(record) == True` mostrano un avviso visivo `"| Errore di valutazione LLM"` e un box `st.error` con `error_message`.
+   - Le minacce vengono ordinate per `risk_factor` decrescente. Eventuali record con `record.status == EvaluationStatus.ERROR` mostrano un avviso visivo `"| Errore di valutazione LLM"` e un box `st.error` con `error_message`.
    - Dentro `st.form("manual_override_form")`, l'analista modifica i campi `Likelihood (1-5)` (`key=f"l_{record.id}"`) e `Impact (1-5)` (`key=f"i_{record.id}"`) di uno o più record.
    - Al click su `"Salva e applica modifiche manuali"`, per ogni record modificato viene invocato:
      `record.update_scores(likelihood=new_l_int, impact=new_i_int, status=EvaluationStatus.EVALUATED, clear_error=True)`.

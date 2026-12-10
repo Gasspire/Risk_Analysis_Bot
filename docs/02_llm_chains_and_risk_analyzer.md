@@ -4,7 +4,7 @@ Questo documento descrive nel dettaglio la costruzione modulare delle catene Lan
 
 **Riferimenti correlati:**
 - Configurazione parametri LLM e concorrenza: [`01_config_models_prompts.md`](./01_config_models_prompts.md) ([`config.py`](../config.py))
-- Modelli Pydantic e prompt di sistema: [`01_config_models_prompts.md`](./01_config_models_prompts.md) ([`models.py`](../models.py), [`prompt.py`](../prompt.py))
+- Modelli Pydantic e prompt di sistema: [`01_config_models_prompts.md`](./01_config_models_prompts.md) ([`models.py`](../models.py), [`core/schemas.py`](../core/schemas.py), [`prompt.py`](../prompt.py))
 - Motore di retrieval semantico: [`03_rag_engine.md`](./03_rag_engine.md) ([`core/rag_engine.py`](../core/rag_engine.py))
 - Orchestrazione conversazionale e UI: [`app.py`](../app.py), [`ui/tab_report.py`](../ui/tab_report.py), [`llm_handler/handlers/`](../llm_handler/handlers/)
 
@@ -72,9 +72,9 @@ def get_llm(
 
 ### 2.3 Catalogo delle 9 Factory di Catene
 
-Tutte le factory restituiscono un oggetto `Runnable[Any, Any]` costruito con l'operatore pipe LCEL (`ChatPromptTemplate | llm[.with_structured_output(...)]`). I prompt con esempi few-shot utilizzano `.partial(...)` per pre-popolare gli esempi prima dell'invocazione.
+Tutte le factory restituiscono un oggetto `Runnable[Any, Any]` costruito attraverso il builder interno `_build_chain(system_prompt, human_prompt, schema_cls=None, partials=None, **llm_kwargs)` usando l'operatore pipe LCEL (`ChatPromptTemplate | llm[.with_structured_output(...)]`). I prompt con esempi few-shot utilizzano `.partial(...)` per pre-popolare gli esempi prima dell'invocazione. Il retry con `tenacity` è centralizzato in `core/llm_utils.py` (`invoke_with_retry`), condiviso con `RiskAnalyzer`, `ContextualAssetStrategy`, `invoke_structured_prompt` e `handle_rag_info`.
 
-| Metodo                                    | Configurazione `get_llm(...)`                                                       | Prompt di Sistema & Umano (`prompt.py`)                                                  | Variabili `.partial(...)`                               | Output / Schema (`models.py`)                         | Chiavi Input Attese al `.invoke(...)`                                                                                               |
+| Metodo                                    | Configurazione `get_llm(...)`                                                       | Prompt di Sistema & Umano (`prompt.py`)                                                  | Variabili `.partial(...)`                               | Output / Schema (`core/schemas.py`)                   | Chiavi Input Attese al `.invoke(...)`                                                                                               |
 | :---------------------------------------- | :---------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------- | :------------------------------------------------------ | :---------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------- |
 | `get_classification_chain()`              | Default (`num_predict=800`)                                                         | `CLASSIFICATION_SYSTEM_PROMPT` + `HUMAN_PROMPT_CLASSIFICATION`                           | `classification_examples=CLASSIFICATION_EXAMPLES`       | `.with_structured_output(TypeOfMeasures)`             | `rag_context`, `threat`, `affected_assets`, `security_measures`                                                                     |
 | `get_likelihood_chain()`                  | Default (`num_predict=800`)                                                         | `LIKELIHOOD_SYSTEM_PROMPT` + `HUMAN_PROMPT_LIKELIHOOD`                                   | `likelihood_examples=LIKELIHOOD_EXAMPLES`               | `.with_structured_output(LikelihoodOutput)`           | `general_context`, `analyst_custom_rules`, `rag_context`, `threat`, `affected_assets`, `security_measures`                          |
@@ -91,30 +91,30 @@ Tutte le factory restituiscono un oggetto `Runnable[Any, Any]` costruito con l'o
 1. **`get_classification_chain(self) -> Runnable[Any, Any]`**
    - Usa `self.get_llm()` con impostazioni standard.
    - Prepara il template con `CLASSIFICATION_SYSTEM_PROMPT` e `HUMAN_PROMPT_CLASSIFICATION`, applicando `classification_examples`.
-   - Vincola l'output a `models.TypeOfMeasures` (lista di `MeasureAnalysis` con flag e rationale preventivi/mitigativi).
+   - Vincola l'output a `core_schemas.TypeOfMeasures` (lista di `MeasureAnalysis` con flag e rationale preventivi/mitigativi).
 2. **`get_likelihood_chain(self) -> Runnable[Any, Any]`**
    - Usa `self.get_llm()` e `LIKELIHOOD_SYSTEM_PROMPT` + `HUMAN_PROMPT_LIKELIHOOD` con `likelihood_examples`.
-   - Vincola l'output a `models.LikelihoodOutput` (`likelihood_score` in `1..5` e `likelihood_reasoning`).
+   - Vincola l'output a `core_schemas.LikelihoodOutput` (`likelihood_score` in `1..5` e `likelihood_reasoning`).
 3. **`get_impact_chain(self) -> Runnable[Any, Any]`**
    - Usa `self.get_llm()` e `IMPACT_SYSTEM_PROMPT` + `HUMAN_PROMPT_IMPACT` con `impact_examples`.
-   - Vincola l'output a `models.ImpactOutput` (`impact_score` in `1..5` e `impact_reasoning`).
+   - Vincola l'output a `core_schemas.ImpactOutput` (`impact_score` in `1..5` e `impact_reasoning`).
 4. **`get_synthesis_chain(self) -> Runnable[Any, Any]`**
    - Usa `self.get_llm()` e `SYNTHESIS_SYSTEM_PROMPT` + `HUMAN_PROMPT_SYNTHESIS`.
-   - Vincola l'output a `models.SynthesisOutput` (`synthesized_reasoning`).
+   - Vincola l'output a `core_schemas.SynthesisOutput` (`synthesized_reasoning`).
 5. **`get_intent_chain(self) -> Runnable[Any, Any]`**
    - Limita la generazione a `num_predict=300` poiché il routing dell'intento richiede un JSON compatto.
-   - Usa `INTENT_SYSTEM_PROMPT` + `HUMAN_PROMPT_USER_INPUT` con `intent_examples` e vincola l'output a `models.IntentOutput`.
+   - Usa `INTENT_SYSTEM_PROMPT` + `HUMAN_PROMPT_USER_INPUT` con `intent_examples` e vincola l'output a `core_schemas.IntentOutput`.
 6. **`get_rag_info_chain(self) -> Runnable[Any, Any]`**
    - È l'unica catena che restituisce direttamente `tmpl | llm` senza `.with_structured_output(...)`, poiché produce risposte discorsive in linguaggio naturale per il Q&A documentale.
 7. **`get_asset_extraction_chain(self) -> Runnable[Any, Any]`**
    - Imposta generazione deterministica e ad alta capacità (`num_predict=2048`, `temperature=0.0`, `seed=42`, `num_ctx=max(self.num_ctx, 8192)`).
-   - Valuta cluster semantici nella strategia `clustering` producendo `models.AssetExtractionOutput`.
+   - Valuta cluster semantici nella strategia `clustering` producendo `core_schemas.AssetExtractionOutput`.
 8. **`get_asset_description_chain(self) -> Runnable[Any, Any]`**
    - Condivide gli stessi parametri LLM deterministici (`num_predict=2048`, `temperature=0.0`, `seed=42`, `num_ctx=max(self.num_ctx, 8192)`).
-   - Genera descrizioni contestualizzate per gli asset estratti tramite `models.AssetDescriptionsOutput`.
+   - Genera descrizioni contestualizzate per gli asset estratti tramite `core_schemas.AssetDescriptionsOutput`.
 9. **`get_contextual_asset_extraction_chain(self) -> Runnable[Any, Any]`**
    - Condivide i medesimi parametri LLM deterministici (`num_predict=2048`, `temperature=0.0`, `seed=42`, `num_ctx=max(self.num_ctx, 8192)`).
-   - Esegue l'estrazione diretta contestuale di nomi e descrizioni da chunk di testo tramite `models.AssetDescriptionsOutput`.
+   - Esegue l'estrazione diretta contestuale di nomi e descrizioni da chunk di testo tramite `core_schemas.AssetDescriptionsOutput`.
 
 ---
 
@@ -135,8 +135,8 @@ Eredita da `RuntimeError` e viene sollevata da `evaluate_likelihood` ed `evaluat
 class RiskAnalyzer:
     def __init__(
         self,
-        chain_factory: LLMChainFactory,
-        rag_engine: RAGEngine,
+        chain_factory: LLMChainFactoryProtocol,
+        rag_engine: KnowledgeBaseProtocol,
         max_retries: int = 2,
         retry_wait_seconds: float = 0.5,
         parallel_enabled: Optional[bool] = None,
@@ -161,12 +161,7 @@ def _invoke_with_retry(self, chain: Any, payload: Dict[str, Any]) -> Any
 
 - **Parametri:** `chain` (oggetto `Runnable` o mock con metodo `.invoke(payload)`), `payload` (dizionario di input del prompt).
 - **Valore di ritorno:** risultato restituito da `chain.invoke(payload)`.
-- **Logica interna:**
-  1. Configura la strategia di attesa con `tenacity`: se `self.retry_wait_seconds > 0`, usa `wait_exponential(multiplier=self.retry_wait_seconds, min=self.retry_wait_seconds, max=max(self.retry_wait_seconds * 4, 0.1))`; altrimenti usa `wait_none()`.
-  2. Istanzia `Retrying(stop=stop_after_attempt(max(1, self.max_retries)), wait=wait_strategy, reraise=True)`.
-  3. Ad ogni tentativo invoca `res = chain.invoke(payload)`.
-  4. **Controllo output nullo:** se `res is None` (caso frequente con parser structured output quando l'LLM produce JSON non conforme), solleva esplicitamente `ValueError("LLM returned empty structured output (None).")` così da attivare il meccanismo di retry.
-- **Gestione errori:** se tutti i tentativi falliscono, `reraise=True` propaga l'ultima eccezione originale al chiamante.
+- **Logica interna:** delega a `core.llm_utils.invoke_with_retry(chain, payload, max_retries=self.max_retries, retry_wait_seconds=self.retry_wait_seconds)` che configura `tenacity` (`wait_exponential` se `retry_wait_seconds > 0`, altrimenti `wait_none()`), applica `stop_after_attempt(max(1, max_retries))` con `reraise=True` e solleva `ValueError("LLM returned empty structured output (None).")` se `res is None`.
 
 ### 3.4 `_select_conservative_mode`
 
@@ -229,14 +224,14 @@ def classify_security_measures(
 - **Parametri:** `threat` (nome/descrizione minaccia), `assets` (asset coinvolti), `measures` (stringa con le misure di sicurezza).
 - **Valore di ritorno:** tupla `(preventive_str, mitigative_str)`.
 - **Logica passo-passo:**
-  1. **Assenza misure:** se `measures.strip().lower()` è in `("", "none", "n/d", "n/a", "nessuna")`, restituisce subito `("None", "None")` senza invocare RAG o LLM.
+  1. **Assenza misure:** se `measures.strip().lower()` è in `("", "none", "n/d", "n/a")`, restituisce subito `("None", "None")` senza invocare RAG o LLM.
   2. **Retrieval RAG:** interroga `self.rag_engine.retrieve_context(f"Security Measures: {measures} | Threat: {threat}")` (con `k=3` di default).
   3. **Sanificazione e invocazione:** applica `prompt.sanitize_xml_content` a `rag_context`, `threat`, `affected_assets` e `security_measures` ed invoca `self.classification_chain` tramite `_invoke_with_retry`.
   4. **Filtro anti-allucinazione:** mantiene solo gli elementi `m` in `res_class.measures` con `m.measure_name` valorizzato e validato da `self._measure_matches(m.measure_name, measures.lower())`.
   5. **Fallback conservativo su lista filtrata vuota:** se `valid_measures` è vuota nonostante un input valorizzato, registra un warning e restituisce `(measures, measures)` in modo che le misure originali vengano considerate sia nella valutazione di Likelihood sia in quella di Impact senza perdere controlli reali.
   6. **Separazione Preventive/Mitigative:** costruisce `prev_list` (`m.is_preventive`) e `mit_list` (`m.is_mitigative`), unendoli con `", "` oppure `"None"` se la rispettiva lista è vuota. Una misura può comparire in entrambe le categorie se sia `is_preventive` sia `is_mitigative` sono `True`.
   7. **Gestione errori:** qualsiasi eccezione durante retrieval o invocazione viene loggata con `logger.warning` e attiva il fallback conservativo `(measures, measures)`.
-- **Chiamanti:** `evaluate_single_threat` (quando `reclassify_measures=True`) e `llm_handler/handlers/discuss.py` (in `_apply_discussion_changes` quando l'utente modifica solo le misure senza forzare un ricalcolo completo).
+- **Chiamanti:** `evaluate_single_threat` (quando `reclassify_measures=True`) e `llm_handler/handlers/change_applier.py` (in `apply_discussion_changes` quando l'utente modifica solo le misure senza forzare un ricalcolo completo).
 
 ### 3.8 `evaluate_likelihood` ed `evaluate_impact`
 
@@ -284,7 +279,7 @@ def synthesize_reasoning(
   1. Sanifica ogni motivazione in `reasonings` con `sanitize_xml_content` e le formatta come elenco puntato (`- ...`).
   2. Sanifica `threat` ed invoca `self.synthesis_chain` tramite `_invoke_with_retry`.
   3. Restituisce `res.synthesized_reasoning`.
-  4. In caso di eccezione, registra un warning e ripiega su `reasonings[0]` (se `reasonings` non è vuota) oppure su `"Errore di calcolo nella sintesi."`.
+  4. In caso di eccezione, registra un warning e ripiega su `reasonings[0]` (se `reasonings` non è vuota) oppure su `"Calculation error during synthesis."`.
 
 ### 3.10 `evaluate_single_threat`
 
@@ -323,14 +318,14 @@ def evaluate_single_threat(
   5. **Gestione `RiskEvaluationError` (Rollback & `EvaluationStatus.ERROR`):**
      - Se `raise_on_error` è `True`, rilancia immediatamente l'eccezione.
      - Altrimenti ripristina `record.likelihood = orig_l`, `record.impact = orig_i`, `record.risk_factor = orig_rf`.
-     - Costruisce `error_reasoning = f"[ERRORE VALUTAZIONE LLM] {err}"`. Tramite l'helper locale `_should_replace_reasoning(existing)`, sostituisce il reasoning della dimensione fallita (o delle dimensioni valutate se `failed_dimension` è ignota) **solo** se il valore precedente era vuoto o `"Da valutare."`; se esisteva già una motivazione valida precedente, la preserva insieme ai punteggi originali.
+     - Costruisce `error_reasoning = f"[LLM EVALUATION ERROR] {err}"`. Tramite l'helper locale `_should_replace_reasoning(existing)`, sostituisce il reasoning della dimensione fallita (o delle dimensioni valutate se `failed_dimension` è ignota) **solo** se il valore precedente era vuoto o `DEFAULT_PENDING_REASONING` (`"Pending evaluation."`); se esisteva già una motivazione valida precedente, la preserva insieme ai punteggi originali.
      - Imposta `record.status = EvaluationStatus.ERROR` (con fallback sicuro alla stringa `"ERROR"` se necessario) e `record.error_message = str(err)`, quindi restituisce `record`.
   6. **Consolidamento e aggiornamento finale:**
      - Se `eval_likelihood`, consolida `(l_scores, l_reasons)` con `_consolidate_dimension(..., "Likelihood", ...)` e aggiorna `record.likelihood` e `record.likelihood_reasoning`.
      - Se `eval_impact`, consolida `(i_scores, i_reasons)` con `_consolidate_dimension(..., "Impact", ...)` e aggiorna `record.impact` e `record.impact_reasoning`.
      - Calcola `record.risk_factor = record.likelihood * record.impact`, aggiorna `record.preventive_measures = prev_str` e `record.mitigative_measures = mit_str`.
      - Imposta `record.status = EvaluationStatus.EVALUATED` e `record.error_message = None`, quindi restituisce `record`.
-- **Chiamanti:** `evaluate_list_of_threats`, `ui/tab_report.py` (fallback nel caso in cui un oggetto mock/custom non esponga `progress_callback`), `llm_handler/handlers/single_threat.py` e `llm_handler/handlers/discuss.py`.
+- **Chiamanti:** `evaluate_list_of_threats`, `ui/tab_report.py`, `llm_handler/handlers/single_threat.py` e `llm_handler/handlers/change_applier.py`.
 
 ### 3.11 `evaluate_list_of_threats`
 
@@ -354,13 +349,9 @@ def evaluate_list_of_threats(
 
 ---
 
-## 4. `llm_handler/formatting.py` — `get_risk_indicator`
+## 4. `llm_handler/formatting.py` — Indicatori di Rischio e Formattazione Markdown
 
-```python
-def get_risk_indicator(risk_factor: int) -> tuple[str, str]
-```
-
-Funzione pura che mappa il `risk_factor` (`likelihood * impact`, compreso tra `1` e `25`) in una coppia `(icona, etichetta)` usata sia nelle risposte Markdown del bot sia nei titoli degli expander del tab Report.
+Oltre a `get_risk_indicator(risk_factor: int) -> tuple[str, str]`, [`llm_handler/formatting.py`](../llm_handler/formatting.py) centralizza tutte le funzioni pure di rendering Markdown condivise tra gli handler (`format_threat_state`, `format_single_threat_result`, `format_assessment_summary_list`, `format_candidate_selection_prompt`, `format_final_discussion_summary`).
 
 | Condizione su `risk_factor` | Icona | Etichetta testuale |
 | :--- | :--- | :--- |
@@ -441,7 +432,7 @@ sequenceDiagram
             RA-->>Caller: Rilancia RiskEvaluationError
         else raise_on_error == False
             RA->>Rec: Ripristina orig_l, orig_i, orig_rf
-            RA->>Rec: Aggiorna reasoning solo se vuoto / "Da valutare."
+            RA->>Rec: Aggiorna reasoning solo se vuoto / DEFAULT_PENDING_REASONING
             RA->>Rec: status = EvaluationStatus.ERROR, error_message = str(err)
             RA-->>Caller: Restituisce record in stato ERROR
         end

@@ -7,18 +7,23 @@ import json
 import logging
 import os
 import re
+import shutil
 import uuid
 from typing import Any, Dict, List, MutableMapping, Optional, Tuple
 
 import requests
 from pydantic import ValidationError
 
+from core.asset_extraction.deduplicator import merge_asset_records
 from models import (
     BotStateEnum,
+    DEFAULT_PENDING_REASONING,
+    DEFAULT_UNCLASSIFIED_MEASURES,
     ExtractedAssetRecord,
     SessionStateData,
     ThreatRecord,
 )
+from storage.file_utils import decode_text_bytes, ensure_safe_path
 
 logger = logging.getLogger(__name__)
 
@@ -54,12 +59,7 @@ def _sanitize_csv_cell(value: Any) -> Any:
 
 def decode_uploaded_text(raw_bytes: bytes) -> str:
     """Decode uploaded text bytes trying UTF-8 (with/without BOM), cp1252, and latin-1."""
-    for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
-        try:
-            return raw_bytes.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    return raw_bytes.decode("latin-1", errors="replace")
+    return decode_text_bytes(raw_bytes) or ""
 
 
 def sanitize_workspace_id(raw_id: Optional[str]) -> Optional[str]:
@@ -73,6 +73,18 @@ def sanitize_workspace_id(raw_id: Optional[str]) -> Optional[str]:
     return cleaned
 
 
+_WORKSPACE_UI_KEYS: Tuple[str, ...] = (
+    "asset_extraction_mode_selector",
+    "chat_select_box",
+    "rename_chat_title_input",
+    "new_chat_name_input",
+    "manual_new_asset_input",
+    "manual_new_asset_desc",
+    "ollama_health",
+    "current_chat",
+)
+
+
 def clear_report_widget_keys(session_state: MutableMapping[str, Any]) -> None:
     """Remove cached ThreatRecord score widget keys (l_*, i_*) from session_state."""
     for key in [
@@ -80,6 +92,13 @@ def clear_report_widget_keys(session_state: MutableMapping[str, Any]) -> None:
         for k in list(session_state.keys())
         if isinstance(k, str) and k.startswith(("l_", "i_"))
     ]:
+        session_state.pop(key, None)
+
+
+def reset_workspace_ui_state(session_state: MutableMapping[str, Any]) -> None:
+    """Clear all workspace-scoped UI widget keys when switching workspaces."""
+    clear_report_widget_keys(session_state)
+    for key in _WORKSPACE_UI_KEYS:
         session_state.pop(key, None)
 
 
@@ -158,12 +177,12 @@ def parse_and_validate_threats_json(
             "preventive_measures": (
                 item["preventive_measures"]
                 if item.get("preventive_measures") is not None
-                else "Non ancora classificate"
+                else DEFAULT_UNCLASSIFIED_MEASURES
             ),
             "mitigative_measures": (
                 item["mitigative_measures"]
                 if item.get("mitigative_measures") is not None
-                else "Non ancora classificate"
+                else DEFAULT_UNCLASSIFIED_MEASURES
             ),
             "likelihood": (
                 item["likelihood"] if item.get("likelihood") is not None else 1
@@ -175,12 +194,12 @@ def parse_and_validate_threats_json(
             "likelihood_reasoning": (
                 item["likelihood_reasoning"]
                 if item.get("likelihood_reasoning") is not None
-                else "Da valutare."
+                else DEFAULT_PENDING_REASONING
             ),
             "impact_reasoning": (
                 item["impact_reasoning"]
                 if item.get("impact_reasoning") is not None
-                else "Da valutare."
+                else DEFAULT_PENDING_REASONING
             ),
         }
 
@@ -204,32 +223,7 @@ def merge_extracted_assets(
     new_items: List[ExtractedAssetRecord],
 ) -> Tuple[List[ExtractedAssetRecord], int]:
     """Merge extracted assets case-insensitively and enrich missing descriptions."""
-    merged: List[ExtractedAssetRecord] = [asset.model_copy() for asset in existing]
-    existing_map: Dict[str, ExtractedAssetRecord] = {
-        asset.name.strip().lower(): asset for asset in merged
-    }
-    added_count = 0
-
-    for item in new_items:
-        key = item.name.strip().lower()
-        if not key:
-            continue
-        if key not in existing_map:
-            copied = item.model_copy()
-            merged.append(copied)
-            existing_map[key] = copied
-            added_count += 1
-        else:
-            current_desc = existing_map[key].description.strip()
-            new_desc = item.description.strip()
-            if (
-                current_desc in ("", "Descrizione non disponibile.")
-                and new_desc
-                and new_desc != "Descrizione non disponibile."
-            ):
-                existing_map[key].description = new_desc
-
-    return merged, added_count
+    return merge_asset_records(existing, new_items)
 
 
 def _serialize_threat_row(record: ThreatRecord) -> Dict[str, Any]:
@@ -407,30 +401,40 @@ def save_workspace_rag_documents(
     text_sources: List[Dict[str, str]],
 ) -> int:
     """Persist uploaded RAG source files safely inside the workspace's documents_rag folder."""
-    if not text_sources:
+    from core.rag_engine import RAGEngine
+
+    return RAGEngine.save_source_documents(rag_docs_dir, text_sources)
+
+
+def seed_workspace_rag_documents(
+    rag_docs_dir: str,
+    chroma_dir: str,
+    base_rag_dir: str,
+) -> int:
+    """Seed a brand-new workspace's documents_rag folder from base_rag_dir (if present)."""
+    if os.path.exists(rag_docs_dir) or os.path.exists(chroma_dir):
+        return 0
+    if not base_rag_dir or not os.path.isdir(base_rag_dir):
         return 0
 
     os.makedirs(rag_docs_dir, exist_ok=True)
-    base_real = os.path.realpath(rag_docs_dir)
-    saved = 0
+    base_real = os.path.realpath(base_rag_dir)
+    target_dir_real = os.path.realpath(rag_docs_dir)
+    copied = 0
 
-    for src in text_sources:
-        content = (src.get("content") or "").strip()
-        raw_name = src.get("source_name") or "document.txt"
-        safe_name = os.path.basename(raw_name.strip())
-        if not safe_name:
+    for fname in sorted(os.listdir(base_real)):
+        if not fname.lower().endswith((".txt", ".md")):
             continue
-        if not safe_name.lower().endswith((".txt", ".md")):
-            safe_name += ".txt"
-        target_real = os.path.realpath(os.path.join(base_real, safe_name))
-        if (
-            os.path.commonpath([base_real, target_real]) != base_real
-            or target_real == base_real
-        ):
+        src_path = os.path.realpath(os.path.join(base_real, fname))
+        if not os.path.isfile(src_path):
             continue
-        if content:
-            with open(target_real, "w", encoding="utf-8") as handle:
-                handle.write(content)
-            saved += 1
+        try:
+            dst_path = ensure_safe_path(
+                target_dir_real, os.path.join(target_dir_real, fname)
+            )
+        except ValueError:
+            continue
+        shutil.copy2(src_path, dst_path)
+        copied += 1
 
-    return saved
+    return copied
