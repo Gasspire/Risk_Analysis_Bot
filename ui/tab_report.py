@@ -96,11 +96,11 @@ def render_report_tab(
         )
 
         for record in sorted_threats:
-            _, label = get_risk_indicator(record.risk_factor)
+            icon, label = get_risk_indicator(record.risk_factor)
             has_error = record.status == EvaluationStatus.ERROR
             error_suffix = " | Errore di valutazione LLM" if has_error else ""
             header_title = (
-                f"{record.threat} | {label} "
+                f"{icon} {record.threat} | {label} "
                 f"(Risk Factor: {record.risk_factor}){error_suffix}"
             )
 
